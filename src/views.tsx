@@ -19,7 +19,7 @@ const plural = (n: number, one: string, few: string, many: string) => `${n} ${n 
 const taskUrl = (id: string) => '/tasks/' + encodeURIComponent(id)
 const orderUrl = (o: m.Order) => `${taskUrl(o.taskId)}/orders/${encodeURIComponent(o.id)}`
 
-function Page(p: { ctx: Ctx, title: string, back?: string, live?: boolean, nav?: boolean, children?: Child }) {
+function Page(p: { ctx: Ctx, title: string, back?: string, live?: boolean, nav?: boolean, trip?: boolean, children?: Child }) {
   const tab = (href: string, text: string, path: string) =>
     <a href={href} aria-label={text} aria-current={p.ctx.path === href ? 'page' : undefined}>
       <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={path} /></svg>
@@ -31,7 +31,7 @@ function Page(p: { ctx: Ctx, title: string, back?: string, live?: boolean, nav?:
     <title>{p.title} · Pick&Go</title><link rel="manifest" href="/manifest.webmanifest" /><link rel="apple-touch-icon" href="/icon.png" />
     <link rel="stylesheet" href={'/app.css?v=' + VERSION} /><script src={'/htmx.js?v=' + VERSION} defer></script><script src={'/app.js?v=' + VERSION} defer></script>
   </head><body hx-boost="true" hx-target="#app" hx-select="#app" hx-swap="outerHTML show:window:top">
-    <div id="app" data-live={p.live ? '1' : undefined} data-session={p.nav === false ? undefined : '1'}>
+    <div id="app" data-trip={p.trip ? "1" : undefined} data-live={p.live ? '1' : undefined} data-session={p.nav === false ? undefined : '1'}>
       <header>
         {p.back ? <a class="back" href={p.back}>← Назад</a> : <span class="brand"><img src="/icon.png" width="30" height="30" alt="" />Pick&Go</span>}
         {!p.ctx.write && p.nav !== false ? <span class="tag">Только чтение</span> : null}
@@ -40,7 +40,7 @@ function Page(p: { ctx: Ctx, title: string, back?: string, live?: boolean, nav?:
         {p.ctx.flash && <p class={'flash' + (p.ctx.flash.bad ? ' bad' : '')} role={p.ctx.flash.bad ? 'alert' : 'status'}>{p.ctx.flash.text}</p>}
         {p.children}
       </main>
-      {p.nav !== false && <nav aria-label="Основные разделы">
+      {!p.trip && p.nav !== false && <nav aria-label="Основные разделы">
         {tab('/tasks', 'Заказы', 'M3 7l9-5 9 5v10l-9 5-9-5z M3 7l9 5 9-5 M12 12v10 M7.5 4.5l9 5')}
         {tab('/shift', 'Смена', 'M6 4h12a3 3 0 0 1 3 3v11a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3z M7 2v4 M17 2v4 M3 9h18 M9 15l2 2 4-4')}
         {tab('/profile', 'Профиль', 'M16 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0 M4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1')}
@@ -70,9 +70,13 @@ const Post = (p: { action: string, text: string, label?: string, hidden?: Record
   </form>
 const Check = (p: { name: string, children?: Child }) => <label class="check"><input type="checkbox" name={p.name} value="1" required /><span>{p.children}</span></label>
 
-const Call = (p: { ctx: Ctx, person: m.Person }) => !p.person.phone
+const Call = (p: { label: string, person: m.Person }) => !p.person.phone
   ? <small>Телефон скрыт. Звоните через штатное приложение</small>
-  : <a class="link" href={'tel:' + p.person.phone}>Позвонить</a>
+  : <a class="phone" aria-label={'Позвонить ' + p.label} href={'tel:' + p.person.phone}>
+    <svg aria-hidden="true" width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M5 3h3l2 5-2.5 2a15 15 0 0 0 6.5 6.5l2-2.5 5 2v3a2 2 0 0 1-2.2 2A18 18 0 0 1 3 5.2 2 2 0 0 1 5 3Z" />
+    </svg>
+  </a>
 
 /** Маршрут от текущего места. Координаты точнее, без них Яндекс ищет по адресу. */
 export function mapUrl({ lat, lon, address }: m.Place) {
@@ -200,26 +204,6 @@ export function TasksPage(p: { ctx: Ctx, lists: m.Lists, notices: Notice[], stal
 
 const left = (cells: m.Cell[] | null | undefined) => (cells || []).reduce((n, c) => n + c.left, 0)
 
-export function TaskPage(p: { ctx: Ctx, task: m.Task, tasks: boolean, cells: Map<string, m.Cell[]> | null }) {
-  const { task: t } = p, active = t.orders.filter(o => !m.CLOSED.includes(o.state)), url = taskUrl(t.id)
-  const can = active.filter(o => m.allowed(o, p.tasks).includes('depart') && !left(p.cells?.get(o.id)))
-  const wait = active.filter(o => !can.includes(o) && !['DELIVERING', 'WAITING_CLIENT', 'RETURNING'].includes(o.state))
-  const docs = can.filter(o => o.b2b).length
-  const groups: [string, m.Order[]][] = [
-    ['Ожидают', active.filter(o => m.isWaiting(o.state) || o.state === 'UNKNOWN')], ['Готовы к изъятию', active.filter(o => o.state === 'READY')],
-    ['Погрузка и изъятые', active.filter(o => m.isLoaded(o.state) || o.state === 'EXTRACTING_STARTED')], ['В пути', active.filter(o => ['DELIVERING', 'WAITING_CLIENT', 'RETURNING'].includes(o.state))], ['Закрыты', t.orders.filter(o => m.CLOSED.includes(o.state))],
-  ]
-  return <Page ctx={p.ctx} title={taskTitle(t)} back="/tasks" live>
-    <h1>{taskTitle(t)}</h1>
-    <p>Закрыто {t.orders.length - active.length} из {t.orders.length}{t.clientInterval ? ` · Клиенты ждут ${t.clientInterval}` : ''}{t.returnBy ? ` · Вернуться к ${t.returnBy}` : ''}</p>
-    {active.some(o => left(p.cells?.get(o.id))) && <a class="button" href={url + '/pickup'}>Изъять из ячеек</a>}
-    {groups.filter(g => g[1].length).map(([title, list]) => <><h2>{title}</h2><article class="card">{list.map(o => <Stop o={o} ctx={p.ctx} n={t.orders.indexOf(o) + 1} />)}</article></>)}
-    <footer>{can.length > 0 && !wait.length ? <Confirm id="go" open="Выехать к клиенту" title="Все заказы в машине?" text={`Клиенты увидят, что вы в пути. Заказов: ${can.length}`} yes="Да, выезжаю" action={url + '/depart'}>{docs > 0 && <Check name="docs">Взял документы с печатями, по 2 экземпляра. B2B-заказов: {docs}</Check>}{p.cells === null && <Bags />}</Confirm>
-      : wait.length > 0 && active.some(o => m.isLoaded(o.state) || o.state === 'READY') ? <small>Выехать можно, когда погружены все заказы. Осталось: № {wait.map(o => m.shortNumber(o.number)).join(', № ')}</small> : null}
-      {!active.length && <a class="button" href="/tasks">К заказам</a>}</footer>
-  </Page>
-}
-
 const Wishes = (p: { o: m.Order }) => p.o.quiet || p.o.atDoor ? <section class="card wish"><h2>Что хочет клиент</h2>
   {p.o.quiet && <p><strong>Тихая доставка.</strong> Сначала позвоните клиенту. Если он не отвечает 5 минут, можно звонить в домофон или дверь</p>}
   {p.o.atDoor && <p><strong>Оставить у двери.</strong> Сфотографируйте все пакеты на фоне места. Клиент получит уведомление, когда вы завершите доставку</p>}</section> : null
@@ -228,62 +212,100 @@ const Wishes = (p: { o: m.Order }) => p.o.quiet || p.o.atDoor ? <section class="
 export const GONE = 'Этого заказа больше нет в вашем рейсе. Откройте актуальный список'
 const Bags = () => <Check name="bags">Ячейки не загрузились. Я проверил, все пакеты у меня</Check>
 
-export function OrderPage(p: { ctx: Ctx, o: m.Order, task: m.Task | null, tasks: boolean, cells: m.Cell[] | null, gone?: boolean, preview?: boolean, multi?: boolean }) {
-  const { o } = p, url = orderUrl(o), can = p.gone || p.preview ? [] : m.allowed(o, p.tasks), why = p.gone ? GONE : m.stop(o), form = { state: o.state }
-  const more = (p.task?.orders.filter(x => x.id !== o.id && !m.CLOSED.includes(x.state)) || []).length, rest = left(p.cells), route = taskUrl(o.taskId)
-  const far = o.state === 'DELIVERING' ? { lat: o.lat, lon: o.lon, who: 'клиента' } : o.state === 'READY' || o.state === 'LOADING' ? { lat: o.hub?.lat, lon: o.hub?.lon, who: 'магазина' } : null
-  const summary = [o.amount && 'Сумма ' + o.amount, o.payment, o.weight && 'Вес ' + o.weight].filter(Boolean).join(' · ')
-  const hint: Partial<Record<m.State, string>> = {
-    ACCEPTED: 'Заказ оформлен и ждёт сборщика', PICKING: 'Дождитесь, пока заказ соберут',
-    READY: p.tasks ? 'Нажмите «Забрать заказ», когда начали забирать его со стеллажа или из зоны выдачи' : '',
-    RETURNING: 'Верните товары сборщику. До этого заказ остаётся в списке заказов', RETURNED: 'Сборщик проверяет товары. Заказ закроется после приёмки',
-  }
-  const depart = (text: string, secondary = false) => <Confirm id="go" open={text} secondary={secondary} title="Заказ в машине?" text="Клиент увидит, что вы в пути" yes="Да, выезжаю" action={url + '/depart'} hidden={form}>{o.b2b && <Check name="docs">Взял документы с печатями, 2 экземпляра</Check>}{p.cells === null && <Bags />}</Confirm>
-  const pickup = <a class="button" href={url + '/pickup'}>Изъять из ячеек: {plural(rest, 'пакет', 'пакета', 'пакетов')}</a>
-  return <Page ctx={p.ctx} title={'№ ' + m.shortNumber(o.number)} back={p.multi || more || (p.task?.orders.length || 0) > 1 ? route : '/tasks'} live>
-    <h1>№ {m.shortNumber(o.number)}</h1>
-    {p.preview && <p class="flash" data-card-refresh={url} role="status">Показана сохранённая карточка. Проверяем данные…</p>}
-    {o.number !== m.shortNumber(o.number) && <small>Для поддержки — № {o.number}</small>}
-    <p><StateLabel o={o} /> <Badges o={o} /></p>
-    {why ? <p class="flash bad" role="alert">{why}</p> : hint[o.state] ? <p class="flash">{hint[o.state]}</p> : null}
-    {p.cells === null && <p class="flash bad" role="alert">Ячейки не загрузились. Уточните у сборщика, где пакеты</p>}
+export const Missing = (p: { ctx: Ctx }) => <Page ctx={p.ctx} title="Заказ недоступен" back="/tasks"><p class="flash bad" role="alert">{GONE}</p></Page>
+
+function Slider(p: { form: string, label: string }) {
+  return <div class="slide-control">
+    <small role="status"></small>
+    <button type="button" disabled data-slider={p.form} data-label={p.label}><i aria-hidden="true">→</i><span>{p.label}</span></button>
+  </div>
+}
+
+type Trip = { ctx: Ctx, orders: m.Order[], tasks: boolean, index: number, preview?: boolean, counts?: Map<string, number>, unavailable?: Set<string>, row?: string }
+const numberFor = (orders: m.Order[], o: m.Order) => orders.some(x => x.id !== o.id && m.shortNumber(x.number) === m.shortNumber(o.number)) ? o.number : m.shortNumber(o.number)
+const formId = (o: m.Order) => 'step-' + o.taskId + '-' + o.id
+function step(p: Trip, o: m.Order) {
+  const can = p.preview || p.unavailable?.has(o.id) ? [] : m.allowed(o, p.tasks)
+  return can.includes('arrive') ? 'arrive' : can.includes('deliver') ? 'handover' : ''
+}
+
+export function TripPage(p: Trip) {
+  const { orders, index } = p, active = orders[index]!, multi = orders.length > 1
+  const back = !m.travelling(active) && !m.CLOSED.includes(active.state) ? taskUrl(active.taskId) + (p.row ? '#' + p.row : '') : '/tasks'
+  return <Page ctx={p.ctx} title="Рейс" back={back} live trip>
+    {p.preview && <p class="flash" data-card-refresh={orderUrl(active)} role="status">Показана сохранённая карточка. Проверяем данные…</p>}
+    <div class="track" data-index={index}>
+      {orders.map((o, i) => <section class="slide" data-url={orderUrl(o)} data-state={o.state} data-stop={m.stop(o)} inert={i !== index}>
+        <TripCard {...p} o={o} />
+      </section>)}
+    </div>
+    <div class="dock">
+      <div role="status" data-announcement class="sr-only"></div>
+      {orders.some(o => o.state === 'RETURNING') && <div class="returns">{orders.map((o, i) => o.state === 'RETURNING' && <button class="link" data-to={i}>В магазин · № {m.shortNumber(o.number)}</button>)}</div>}
+      {orders.map((o, i) => {
+        const action = step(p, o)
+        const label = action === 'handover' ? 'Вручить' : p.tasks ? 'Я на месте' : 'Иду от машины'
+        return <div data-panel={orderUrl(o)} hidden={i !== index}>
+          {action && <Slider form={formId(o)} label={label + ' · № ' + numberFor(orders, o)} />}
+          {action === 'handover' && <a class="link refuse" href={orderUrl(o) + '/return'}>Отказ</a>}
+        </div>
+      })}
+      {multi && <div class="pager">
+        <button data-dir="-1" aria-label="Предыдущий заказ">‹</button>
+        <div>{orders.map((o, i) => <button data-to={i} aria-label={'№ ' + numberFor(orders, o) + ', ' + STATE[o.state]} aria-current={i === index ? 'step' : undefined}>
+          {m.stop(o) || o.state === 'RETURNING' || p.unavailable?.has(o.id) ? '!' : m.CLOSED.includes(o.state) ? '✓' : '•'}
+        </button>)}</div>
+        <button data-dir="1" aria-label="Следующий заказ">›</button>
+      </div>}
+    </div>
+  </Page>
+}
+
+function TripCard(p: Trip & { o: m.Order }) {
+  const { o } = p, url = orderUrl(o), action = step(p, o), count = p.counts?.get(o.id)
+  const summary = [count && plural(count, 'пакет', 'пакета', 'пакетов'), o.items.some(i => i.frozen) && 'Есть заморозка', o.amount && 'Сумма ' + o.amount, o.payment, o.weight].filter(Boolean).join(' · ')
+  const far = o.state === 'DELIVERING' ? { lat: o.lat, lon: o.lon, who: 'клиента' } : m.pickingUp(o, p.tasks) || o.state === 'READY' ? { lat: o.hub?.lat, lon: o.hub?.lon, who: 'магазина' } : null
+  return <>
+    <div class="heading"><h1>№ {m.shortNumber(o.number)}</h1><StateLabel o={o} /><Badges o={o} /></div>
+    {m.stop(o) && <p class="flash bad" role="alert">{m.stop(o)}</p>}
+    {p.unavailable?.has(o.id) && <p class="flash bad">Не удалось загрузить карточку. Потяните вниз для повтора.</p>}
     {far?.lat && far.lon && <p class="flash bad" hidden data-far-lat={far.lat} data-far-lon={far.lon} data-far-max={o.hub?.confirmDistance || 300} data-far-who={far.who}></p>}
     {o.state === 'RETURNING' && o.hub && <section class="card"><h2>Куда вернуть товары</h2><p>{o.hub.name}</p><Address place={o.hub} /></section>}
+    <section class="card"><Address place={o} /><strong>{interval(o)}</strong></section>
     {o.comment && <section class="card wish"><h2>Комментарий</h2><p class="note">{o.comment}</p></section>}
     <Wishes o={o} />
-    <section class="card"><h2>{o.state === 'RETURNING' ? 'Адрес клиента' : 'Куда везти'}</h2><Address place={o} />
-      <p>{interval(o)}{o.departBy && !['DELIVERING', 'WAITING_CLIENT'].includes(o.state) ? <><br />Выехать до {o.departBy}</> : null}{o.arriveBy && <><br />Приехать до {o.arriveBy}</>}{o.deliverBy && <><br />Отдать до {o.deliverBy}</>}</p>
-    </section>
     {o.b2b && <section class="card wish"><h2>B2B-доставка</h2><p>{o.company}</p><p>Отдайте клиенту 2 экземпляра документов. Заберите один, с подписями и печатями на каждой странице</p></section>}
-    <section class="card"><h2>Контакты</h2>
-      <div class="person"><p>Клиент<br /><strong>{o.client.name || 'Без имени'}</strong></p><Call ctx={p.ctx} person={o.client} /></div>
-      {(o.picker.name || o.picker.phone) && <div class="person"><p>Сборщик<br /><strong>{o.picker.name}</strong></p><Call ctx={p.ctx} person={o.picker} /></div>}</section>
+    <div class="card person"><strong>{o.client.name || 'Клиент'}</strong><Call label={'клиенту · № ' + numberFor(p.orders, o)} person={o.client} /></div>
     {summary && <p class="card">{summary}</p>}
-    {o.items.some(i => i.frozen) && <p class="flash">В заказе есть заморозка</p>}
-    <footer>
-      {can.includes('take') && <Post action={url + '/take'} text="Забрать заказ" hidden={form} />}
-      {rest > 0 && (can.includes('extracted') || can.includes('depart')) && pickup}
-      {!rest && can.includes('extracted') && (p.cells?.length || !can.includes('depart')) && <Post action={url + '/extracted'} text="Пакеты у меня" hidden={form} />}
-      {!rest && can.includes('depart') && !(can.includes('extracted') && p.cells?.length) && (more
-        ? <><a class="button" href={route}>К рейсу</a>{depart('Выехать только с этим заказом', true)}</> : depart(p.tasks ? 'Выехать к клиенту' : 'Начать доставку'))}
-      {can.includes('arrive') && <Confirm id="near" open={p.tasks ? 'Я на месте' : 'Иду от машины'} title="Вы уже близко?" text="Клиент получит уведомление, что вы скоро будете. Не меняйте статус, если это не так" yes={p.tasks ? 'Я на месте' : 'Иду от машины'} action={url + '/arrive'} hidden={form} />}
-      {can.includes('deliver') && <><a class="button" href={url + '/handover'}>Завершить доставку</a><a class="button secondary" href={url + '/return'}>Клиент отказывается</a></>}
-      {can.includes('handback') && <Post action={url + '/handback'} text="Ожидать приёма возврата" hidden={form} />}
-    </footer>
-  </Page>
+    {action && <form id={formId(o)} data-step method="post" action={url + '/' + action} hx-boost="false">
+      <input type="hidden" name="state" value={o.state} />
+      {action === 'handover' ? <Checks o={o} url={url} /> : <small>Клиент получит уведомление о прибытии</small>}
+    </form>}
+    {!p.preview && !p.unavailable?.has(o.id) && o.state === 'RETURNING' && <Confirm id={'return-' + o.id} open="Ожидать приёма возврата" title="Передали возврат сборщику?" text={'№ ' + numberFor(p.orders, o) + ' · ' + o.address} yes="Да, передал" action={url + '/handback'} hidden={{ state: o.state }} />}
+    {!p.preview && !m.travelling(o) && !m.CLOSED.includes(o.state) && <a class="button" href={taskUrl(o.taskId) + (p.row ? '#' + p.row : '')}>Изъять из ячеек · К рейсу</a>}
+    <details class="card"><summary>Детали заказа</summary>
+      <small>Для поддержки — № {o.number}</small>
+      <p>{[o.departBy && 'Выехать до ' + o.departBy, o.arriveBy && 'Приехать до ' + o.arriveBy, o.deliverBy && 'Отдать до ' + o.deliverBy].filter(Boolean).join(' · ')}</p>
+      {(o.picker.name || o.picker.phone) && <div class="person"><p>Сборщик<br /><strong>{o.picker.name}</strong></p><Call label={'сборщику · № ' + numberFor(p.orders, o)} person={o.picker} /></div>}
+    </details>
+  </>
 }
 
 type PickupGroup = { o: m.Order, cells: m.Cell[], packages: number }
 
-export function PickupPage(p: { ctx: Ctx, task: m.Task, groups: PickupGroup[], tasks: boolean }) {
+export function PickupPage(p: { ctx: Ctx, task: m.Task, groups: PickupGroup[], tasks: boolean, manual: boolean }) {
   const { groups, task } = p
   const rows = groups.flatMap(({ o, cells }) => cells.map((c, index) => ({ o, c, index })))
   rows.sort((a, b) => a.c.rack - b.c.rack || a.c.number - b.c.number)
   const zones = [...new Set([...Object.keys(CELL), ...rows.map(x => x.c.type)])]
   const scan = rows.find(({ c }) => c.codes.length && c.left)
-  const back = task.orders.length === 1 ? orderUrl(task.orders[0]!) : taskUrl(task.id)
-  return <Page ctx={p.ctx} title="Изъятие из ячеек" back={back}>
+  const waiting = m.loadingOrders(task)
+  const ready = waiting.length && waiting.every(o => m.allowed(o, p.tasks).includes('depart'))
+  return <Page ctx={p.ctx} title="Изъятие из ячеек" back="/tasks" live>
     <h1>Изъятие из ячеек</h1>
+    <p>{taskTitle(task)} · {task.clientInterval}</p>
+    {task.orders.filter(o => o.state === 'RETURNING').map(o => <a class="link" href={orderUrl(o)}>В магазин · № {m.shortNumber(o.number)}</a>)}
+    <article class="card">{task.orders.map(o => <Stop o={o} ctx={p.ctx} />)}</article>
     {p.tasks && task.orders.filter(o => m.allowed(o, true).includes('take')).map(o =>
       <Post action={orderUrl(o) + '/take'} text={'Забрать заказ № ' + m.shortNumber(o.number)} hidden={{ state: o.state }} />)}
     {scan && <section class="card stack"><h2>Код пакета</h2>
@@ -295,8 +317,8 @@ export function PickupPage(p: { ctx: Ctx, task: m.Task, groups: PickupGroup[], t
       if (!zone.length) return null
       return <><h2>{CELL[type] || type || 'Зона не указана'}</h2><ul class="card cells">{zone.map(({ o, c, index }) => {
         const action = orderUrl(o) + '/pickup', key = m.cellKey(c)
-        return <li data-cell data-order={o.id} data-left={c.left} data-total={c.total}>
-          <div><strong>{c.rack}-{c.number}</strong><small>Заказ № {m.shortNumber(o.number)}</small></div>
+        return <li id={`cell-${o.id}-${index}`} data-cell data-order={o.id} data-left={c.left} data-total={c.total}>
+          <a href={orderUrl(o) + `?row=cell-${o.id}-${index}`}><strong>{c.rack}-{c.number}</strong><small>Заказ № {m.shortNumber(o.number)}</small></a>
           <b data-progress>{c.total - c.left} из {c.total}</b>
           {!c.left ? <span class="state ok">Забрано</span> : m.stop(o) ? <span class="state bad">Стоп</span> : c.codes.length ? <span class="state wait">QR</span> :
             <form method="post" action={action} data-row-form hx-boost="false">
@@ -315,36 +337,37 @@ export function PickupPage(p: { ctx: Ctx, task: m.Task, groups: PickupGroup[], t
       return <section class="card" data-summary={o.id} data-total={total}>
         <a class="link" href={orderUrl(o)}>№ {m.shortNumber(o.number)}</a> · <span data-count>{cells.length ? `изъято ${total - rest} из ${total}` : 'ячеек нет'}</span>
         {packages > 0 && <small> · в заказе {plural(packages, 'пакет', 'пакета', 'пакетов')}</small>}
-        {!cells.length && <p>Заказ не размещён в ячейках. Заберите его у сборщика</p>}
+        {!p.manual && !cells.length && <p>Заказ не размещён в ячейках. Заберите его у сборщика</p>}
         {m.stop(o) ? <p class="flash bad">{m.stop(o)}</p> : <div data-finish hidden={rest > 0}>
-          {p.tasks && cells.length ? <Post action={orderUrl(o) + '/extracted'} text={'Готово · № ' + m.shortNumber(o.number)} hidden={{ state: o.state }} /> : <a class="button secondary" href={orderUrl(o)}>К заказу</a>}
+          {p.tasks && !p.manual && (cells.length || o.state === 'EXTRACTING_STARTED') ? <Post action={orderUrl(o) + '/extracted'} text={'Готово · № ' + m.shortNumber(o.number)} hidden={{ state: o.state }} /> : <a class="button secondary" href={orderUrl(o)}>К заказу</a>}
         </div>}
       </section>
     })}
-    <a class="button" href={back}>{task.orders.length > 1 ? 'К рейсу' : 'Назад к заказу'}</a>
+    {ready ? <footer class="departure">
+      <form data-step id="depart" method="post" action={taskUrl(task.id) + '/depart'} hx-boost="false">
+        <input type="hidden" name="manifest" value={m.manifest(task)} />
+        {waiting.some(o => o.b2b) && <Check name="docs">Взял документы с печатями, по 2 экземпляра для B2B</Check>}
+        {p.manual && <Bags />}
+      </form>
+      <Slider form="depart" label={'Выехать · № ' + waiting.map(o => numberFor(waiting, o)).join(', ')} />
+    </footer> : <p class="flash">Выехать можно, когда погружены все заказы</p>}
   </Page>
 }
 
-export function HandoverPage(p: { ctx: Ctx, o: m.Order, url: string }) {
+function Checks(p: { o: m.Order, url: string }) {
   const { o } = p, changes = o.items.filter(i => i.returned > 0)
-  return <Page ctx={p.ctx} title="Завершить доставку" back={p.url}>
-    <h1>Завершить доставку</h1><p>№ {m.shortNumber(o.number)}, {o.address}</p>
-    <form method="post" action={p.url + '/handover'} class="stack" hx-disabled-elt="find button">
-      <input type="hidden" name="state" value={o.state} />
-      {o.quiet && <p class="flash">Тихая доставка: сначала звонок, потом домофон</p>}
-      {o.atDoor && <section class="card stack"><h2>Фото у двери</h2><p>Все пакеты должны быть в кадре, на фоне места.</p>
+  return <>
+    {o.atDoor && <section class="card stack"><h2>Фото у двери</h2><p>Все пакеты должны быть в кадре, на фоне места.</p>
         <label class="button secondary">Открыть камеру<input type="file" accept="image/*" capture="environment" data-photo /></label>
         <img data-preview alt="Снимок пакетов" hidden /><button type="button" class="secondary" data-share hidden>Сохранить или отправить снимок</button>
         <small>Способ отправки таких фото в Ленту не найден. Снимок остаётся на телефоне, сохраните его.</small><Check name="door">Пакеты у двери, фото сделано</Check></section>}
       {o.b2b && <section class="card stack"><h2>Документы</h2><Check name="copy">Клиент вернул один экземпляр</Check><Check name="sign">Печать и подпись есть на каждой странице</Check></section>}
       {changes.length > 0 && <section class="card"><h2>Изменения в заказе</h2><p>Позиций с отказом — {changes.length}</p><a class="link" href={p.url + '/return'}>Исправить</a></section>}
       <p>{changes.length ? 'После вручения верните отказные товары сборщику.' : 'Нажимайте, когда заказ уже у клиента.'}</p>
-      <footer><button>Заказ вручён</button></footer>
-    </form>
-  </Page>
+  </>
 }
 
-export function ReturnPage(p: { ctx: Ctx, o: m.Order, url: string }) {
+export function ReturnPage(p: { orders: m.Order[], ctx: Ctx, o: m.Order, url: string }) {
   const { o } = p, action = p.url + '/return'
   return <Page ctx={p.ctx} title="Отказ клиента" back={p.url}>
     <h1>Отказ клиента</h1><p>Укажите, сколько клиент не берёт. Каждое изменение сразу уходит в Ленту.</p>
@@ -356,8 +379,8 @@ export function ReturnPage(p: { ctx: Ctx, o: m.Order, url: string }) {
           {i.unit === 'гр' || i.total === 1 ? <>{b(0, 'Берёт', 'Берёт ' + i.name)}{b(i.total, 'Отказ', 'Отказ от ' + i.name)}</>
             : <>{b(i.returned - 1, '−', 'Уменьшить отказ: ' + i.name)}<output>{i.returned}</output>{b(i.returned + 1, '+', 'Увеличить отказ: ' + i.name)}{b(i.total, 'Всё', 'Отказ от всех: ' + i.name)}</>}</form>}</section>
     })}
-    <footer><a class="button" href={p.url + '/handover'}>Готово, к вручению</a>
-      <Confirm id="all" open="Полный возврат заказа" secondary title="Полный возврат заказа" text="Вы уверены, что клиент не будет принимать заказ?" yes="Да, уверен" action={action} hidden={{ all: '1' }} /></footer>
+    <footer><a class="button" href={p.url}>Готово, к вручению</a>
+      <Confirm id="all" open="Полный возврат заказа" secondary title="Полный возврат заказа" text={'№ ' + numberFor(p.orders, o) + ' · ' + o.address + '. Клиент не принимает заказ?'} yes="Да, уверен" action={action} hidden={{ all: '1' }} /></footer>
   </Page>
 }
 
@@ -367,7 +390,7 @@ export function ReworkPage(p: { ctx: Ctx, r: m.Rework }) {
   return <Page ctx={p.ctx} title={back ? 'Возврат' : 'Довоз'} back="/tasks" live>
     <h1>{back ? 'Забрать возврат' : 'Довоз'} № {m.shortNumber(r.id)}</h1><p><b class="state ok">{reworkState(r.state)}</b> <small>по заказу № {m.shortNumber(r.orderId)}</small></p>
     {r.comment && <p class="flash">{r.comment}</p>}
-    <section class="card"><h2>{back ? 'Откуда забрать товары' : 'Адрес доставки'}</h2><Address place={r.client} /><div class="person"><p>Клиент<br /><strong>{r.client.name}</strong></p><Call ctx={p.ctx} person={r.client} /></div></section>
+    <section class="card"><h2>{back ? 'Откуда забрать товары' : 'Адрес доставки'}</h2><Address place={r.client} /><div class="person"><p>Клиент<br /><strong>{r.client.name}</strong></p><Call label="клиенту" person={r.client} /></div></section>
     {back && <section class="card"><h2>Куда вернуть товары</h2><p>{r.hub.name}</p><Address place={r.hub} /></section>}
     {r.items.some(i => i.frozen) && <p class="flash">Есть заморозка</p>}
     <footer>{next ? <Confirm id="next" open={text} title={text + '?'} text={next === 'WAITING_CLIENT' ? 'Клиент получит уведомление, что вы рядом' : 'Статус сразу изменится в Ленте'} yes="Да" action={url} hidden={{ state: r.state }} /> : <a class="button" href="/tasks">К заказам</a>}</footer>

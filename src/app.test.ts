@@ -83,6 +83,8 @@ describe('рейс', () => {
     const r = await onShift('orders'), P = '/tasks/501/orders/1842'
     expect(await r.get(P)).not.toContain('Забрать заказ')
     for (const code of ['201', '202', '203']) await r.act(P + '/pickup', { code })
+    expect(await r.act(P + '/depart', { state: 'READY' })).toContain('только со всем рейсом')
+    r.demo(d => { d.tasks[0]!.orders[1]!.state = 'CANCELED' })
     await r.act(P + '/depart', { state: 'READY' })
     expect(await r.get(P)).toContain('Иду от машины')
     await r.act(P + '/arrive', { state: 'DELIVERING' })
@@ -131,7 +133,7 @@ describe('рейс', () => {
       expect(pages[2]!).toContain('Подъезд со двора')
       expect(pages[2]!).toContain('Код домофона 15К')
       expect(pages[2]!).not.toContain('Бананы')
-      expect(pages[2]!.indexOf('Код домофона')).toBeLessThan(pages[2]!.indexOf('Куда везти'))
+      expect(pages[2]!.indexOf('Код домофона')).toBeGreaterThan(pages[2]!.indexOf('aria-label="Маршрут"'))
     }
     expect(m.order({ id: 1, comment: ' Тест ', comments: { courierComment: 'Тест' } }, null, '1').comment).toBe('Тест')
   })
@@ -142,12 +144,12 @@ describe('рейс', () => {
     for (const o of d.tasks[0]!.orders) { o.state = branch === 'tasks' ? 'EXTRACTING_FINISHED' : 'READY'; o.cells = [] }
     if (branch === 'tasks') for (const o of d.tasks[0]!.orders) o.state = 'LOADING'
     const state = d.tasks[0]!.orders[0]!.state
-    expect(await r.get(A)).toContain('name="bags"'); expect(await r.get('/tasks/501')).toContain('name="bags"')
+    expect(await r.get(A)).toContain('К рейсу'); expect(await r.get('/tasks/501')).toContain('name="bags"')
     expect(await r.act(A + '/depart', { state })).toContain('Подтвердите, что все пакеты у вас')
     expect(await r.act('/tasks/501/depart')).toContain('Подтвердите, что все пакеты у вас')
     expect(d.tasks[0]!.orders.map(o => o.state)).toEqual([state, state])
-    await r.act(A + '/depart', { state, bags: '1' }); expect(d.tasks[0]!.orders[0]!.state).toBe('DELIVERING')
-    await r.act('/tasks/501/depart', { bags: '1', docs: '1' }); expect(d.tasks[0]!.orders[1]!.state).toBe('DELIVERING')
+    await r.act(A + '/depart', { state, bags: '1' }); expect(d.tasks[0]!.orders[0]!.state).toBe(state)
+    await r.act('/tasks/501/depart', { bags: '1', docs: '1' }); expect(d.tasks[0]!.orders.map(o => o.state)).toEqual(['DELIVERING', 'DELIVERING'])
   })
 
   test('снятый с курьера заказ не принимает команды', async () => {
@@ -448,7 +450,7 @@ test('короткий номер в интерфейсе и push, полный 
   expect(await r.get(url + '/return')).toContain('Молоко')
   const handover = visible(await r.get(url + '/handover'))
   expect(handover).toContain('№ 0012')
-  expect(handover).not.toContain(number)
+  expect(handover.split(number)).toHaveLength(2)
   expect(handover).not.toContain('Молоко')
   const snap = { [number]: { number, url, state: 'READY' as const, held: false } }
   expect(diff({}, snap)[0]!.url).toBe(url)
@@ -572,7 +574,7 @@ describe('общая выдача', () => {
 describe('обновление и раздел смены', () => {
   test('три подписанные иконки и доступная команда обновления на каждом экране', async () => {
     const r = await onShift('orders')
-    for (const [path, label] of [['/tasks', 'Заказы'], [A, 'Заказы'], [A + '/pickup', 'Заказы'], ['/shift', 'Смена'], ['/shift/past', 'Смена'], ['/profile', 'Профиль']] as const) {
+    for (const [path, label] of [['/tasks', 'Заказы'], [A + '/pickup', 'Заказы'], ['/shift', 'Смена'], ['/shift/past', 'Смена'], ['/profile', 'Профиль']] as const) {
       const page = await r.get(path), nav = page.match(/<nav[^>]*>(.*?)<\/nav>/s)![1]!
       expect(nav.match(/<svg /g)).toHaveLength(3)
       expect(nav.match(/aria-current="page"/g)).toHaveLength(1)
@@ -737,6 +739,7 @@ describe('предзагрузка', () => {
     await r.req('POST', A + '/depart', { state: 'READY' })
     expect(calls).not.toContain('orderUpdate')
     o.state = 'READY'
+    d.tasks[0]!.orders[1]!.state = 'CANCELED'
     await r.req('POST', A + '/depart', { state: 'READY' })
     expect(calls.filter(x => x === 'orderUpdate')).toHaveLength(1)
     expect((await previews()).some(x => x.url === A)).toBe(false)
@@ -778,4 +781,86 @@ test('одновременные открытия и сверки одной к�
   expect(reads).toBe(1)
   await r.req('POST', A + '/depart', { state: 'READY' })
   expect(reads).toBe(2)
+})
+
+describe('подтверждение рейса', () => {
+  for (const branch of ['tasks', 'orders'] as const) {
+    test(branch + ' не переходить к соседнему заказу, когда после вручения не удалось перечитать заказ', async () => {
+      const d = demoState(branch); await startShift(demoCall(d), { end: '23:59' })
+      d.tasks[0]!.orders[0]!.state = 'WAITING_CLIENT'
+      d.tasks[0]!.orders[1]!.state = 'DELIVERING'
+      let written = false
+      const r = rig({ write: true, fetch: async (method, p) => {
+        if (method === 'authTokenGet') return { token: 'T' }
+        if (written && ['orderGet', 'getCourierTaskOrder'].includes(method)) throw Error('обрыв')
+        if (['orderUpdate', 'updateCourierTaskOrderState'].includes(method)) written = true
+        return demoCall(d)(method, p)
+      } })
+      const res = await r.req('POST', A + '/handover', { state: 'WAITING_CLIENT' })
+      expect(written).toBe(true)
+      expect(res.headers.get('location')).toBe(A)
+    })
+    test(branch + ' RETURNING не блокирует общий выезд погруженных заказов', async () => {
+      const r = await onShift(branch)
+      r.demo(d => {
+        const [a, b] = d.tasks[0]!.orders
+        a!.state = 'RETURNING'
+        b!.state = branch === 'tasks' ? 'EXTRACTING_FINISHED' : 'READY'
+        b!.cells = []
+      })
+      expect(await r.get('/tasks/501')).toContain('/tasks/501/depart')
+      const result = await r.act('/tasks/501/depart')
+      expect(result).toContain('Вы начали доставку')
+    })
+  }
+})
+
+for (const branch of ['tasks', 'orders'] as const) describe('экран рейса ' + branch, () => {
+  test('старт на первом незавершённом, точный ID, назад в список, отмена и исчезновение', async () => {
+    const r = await onShift(branch)
+    r.demo(d => {
+      const [a, b] = d.tasks[0]!.orders
+      a!.state = 'DELIVERED'; b!.state = 'WAITING_CLIENT'
+    })
+    expect((await r.req('GET', '/')).headers.get('location')).toBe(B)
+    expect(await r.get('/tasks')).toContain('Мои заказы')
+    const page = await r.fresh(B)
+    expect(page).toContain('data-trip="1"')
+    expect(page).not.toContain('<nav')
+    expect(page).toContain('Вручить · № 1843')
+    expect(page).toContain('class="phone" aria-label="Позвонить клиенту · № 1843"')
+    expect(page).not.toContain('>Позвонить</a>')
+    expect(page).toContain('name="door"')
+    expect(page).toContain('>Отказ</a>')
+    expect(page.indexOf('class="dock"')).toBeGreaterThan(page.lastIndexOf('class="slide"'))
+    expect(await r.fresh(A + '99')).toContain('больше нет в вашем рейсе')
+    r.demo(d => { d.tasks[0]!.orders[0]!.state = 'DELIVERING'; d.tasks[0]!.orders[1]!.state = 'CANCELED' })
+    const cancel = await r.fresh(B)
+    expect(cancel).not.toContain('Вручить · № 1843')
+    expect(cancel).toContain('Заказ отменён')
+    expect(await r.fresh(A)).toContain(branch === 'tasks' ? 'Я на месте' : 'Иду от машины')
+  })
+  test('вручение последнего ведёт к первому, двойная отправка меняет статус один раз', async () => {
+    const r = await onShift(branch)
+    r.demo(d => {
+      const [a, b] = d.tasks[0]!.orders
+      a!.state = 'DELIVERING'; b!.state = 'WAITING_CLIENT'
+    })
+    const deliver = () => r.req('POST', B + '/handover', { state: 'WAITING_CLIENT', door: '1' })
+    const [first, second] = await Promise.all([deliver(), deliver()])
+    expect(first.headers.get('location')).toBe(A)
+    expect(second.headers.get('location')).not.toBe(A)
+    expect(r.store.db.query("SELECT COUNT(*) n FROM journal WHERE action='deliver'").get()).toEqual({ n: 1 })
+    r.demo(d => { d.tasks[0]!.orders.splice(1) })
+    expect(await r.fresh(A)).not.toContain('class="pager"')
+  })
+  test('сверка состава перед выездом и возврат из карточки к ячейке', async () => {
+    const r = await onShift(branch)
+    r.demo(d => { for (const o of d.tasks[0]!.orders) o.state = branch === 'tasks' ? 'LOADING' : 'READY' })
+    const page = await r.get('/tasks/501')
+    expect(page).toContain('?row=cell-1842-0')
+    expect(page).toContain('data-slider="depart"')
+    expect(await r.fresh(A + '?row=cell-1842-0')).toContain('/tasks/501#cell-1842-0')
+    expect(await r.act('/tasks/501/depart', { manifest: '[]' })).toContain('Состав рейса изменился')
+  })
 })

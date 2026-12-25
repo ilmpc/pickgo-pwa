@@ -69,7 +69,7 @@ summary.link::after{content:" ▾"}
 summary.link{display:block;line-height:44px}
 .destination{display:flex;align-items:center;gap:12px;margin:4px 0 10px}
 .destination p{flex:1;min-width:0;margin:0;line-height:1.35;white-space:pre-line;-webkit-user-select:text;user-select:text}
-.route{flex:none;display:grid;place-items:center;width:48px;height:48px;border-radius:15px;background:#e6ebe2;color:var(--dark)}
+.phone,.route{flex:none;display:grid;place-items:center;width:48px;height:48px;border-radius:15px;background:#e6ebe2;color:var(--dark)}
 .route:active{background:var(--lime)}
 .comment-dot{display:inline-block;width:12px;height:12px;margin-left:6px;border-radius:50%;vertical-align:1px;background:#ffcf24;border:1.5px solid #876100}
 .items{list-style:none;margin:0;padding:0}
@@ -126,3 +126,38 @@ dialog button+button{margin-top:8px}
 .cells [aria-busy=true] button{opacity:1;background:var(--soft)}
 .cells [data-extract].ok{opacity:1;background:#e6f4ce;color:var(--ink)}
 [data-finish]{margin-top:10px}
+
+/* Рейс: прокручивается только содержимое карточки, панель вне scroll-snap. */
+[data-trip]{height:100vh;height:100dvh;display:flex;flex-direction:column;max-width:560px;margin:auto}
+[data-trip] header,[data-trip] main{margin:0;width:100%}
+[data-trip] main{display:flex;flex-direction:column;min-height:0;flex:1;padding:0}
+[data-trip] main>.flash{margin:0 16px 6px;padding:8px 12px;font-size:15px}
+.track{position:relative;display:flex;flex:1;min-height:0;overflow:auto hidden;scroll-snap-type:x mandatory;overscroll-behavior:contain;scrollbar-width:none}
+.track::-webkit-scrollbar,.pager>div::-webkit-scrollbar{display:none}
+.slide{flex:0 0 100%;min-width:0;overflow:hidden auto;overscroll-behavior-y:contain;scroll-snap-align:start;scroll-snap-stop:always;padding:0 16px 12px}
+.slide .card{padding:12px 14px;margin:0 0 8px;border-radius:16px}
+.slide .card p:last-child{margin:0}
+.slide details{margin-top:12px}
+.slide summary{line-height:32px;font-weight:650;cursor:pointer}
+.heading,.dock [data-panel],.pager,.pager>div,.returns{display:flex;align-items:center}
+.heading{gap:6px;flex-wrap:wrap;margin-bottom:10px}
+.heading h1{margin:0 4px 0 0}
+.dock{padding:8px 20px max(8px,env(safe-area-inset-bottom));background:#fff;border-top:1px solid var(--line)}
+.dock [data-panel]{gap:12px}
+.refuse{color:#943815}
+.returns,.pager>div{overflow:auto;gap:12px;scrollbar-width:none}
+.pager,.pager>div{justify-content:safe center;gap:0}
+.pager button{flex:0 0 44px;width:44px;min-height:44px;font-size:24px;padding:0;background:none;color:var(--ink)}
+.pager [aria-current=step]{box-shadow:inset 0 0 0 2px var(--dark);border-radius:50%;background:var(--lime)}
+.pager{margin-top:5px}
+[data-lock] .track{overflow-x:hidden}
+[data-moving] .slide :is(a,button,input,summary),[data-moving] .dock,[data-sending] :is(a,button,input){pointer-events:none}
+.slide-control{flex:1;min-width:0;overflow-wrap:anywhere}
+.slide-control small:not(:empty){display:block;text-align:center;padding:0 0 5px}
+[data-slider]{position:relative;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;min-height:58px;padding:8px 8px 8px 58px;border-radius:30px;font-size:16px;line-height:1.2}
+[data-slider] i{position:absolute;left:5px;width:48px;height:48px;display:grid;place-items:center;background:var(--lime);color:var(--dark);border-radius:50%;font:700 26px/1 sans-serif;transform:translateX(var(--drag,0px));z-index:1}
+[data-slider][style] span{opacity:.55}
+[data-slider]:disabled{opacity:.6}
+.cells li>a{text-decoration:none;min-height:44px}
+.cells li:target{background:#edf7ce}
+.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}

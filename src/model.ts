@@ -187,3 +187,12 @@ export function deliveries(lists: Lists): Task[] {
   const priority = (t: Task) => t.rework ? Number(CLOSED.includes(t.rework.state)) * 2 : Math.min(2, ...t.orders.map(o => deliveryRank(o.state)))
   return [...routes.values()].sort((a, b) => priority(a) - priority(b))
 }
+
+export const travelling = (o: Order) => ['DELIVERING', 'WAITING_CLIENT', 'RETURNING'].includes(o.state)
+export const loadingOrders = (t: Task) => t.orders.filter(o => !CLOSED.includes(o.state) && !travelling(o))
+export function nextStop(orders: Order[], after?: string) {
+  const pos = orders.findIndex(o => o.id === after) + 1
+  const rest = [...orders.slice(pos), ...orders.slice(0, pos)].filter(o => o.id !== after && !CLOSED.includes(o.state))
+  return rest.find(o => o.state !== 'RETURNING') || rest[0]
+}
+export const manifest = (t: Task) => JSON.stringify(loadingOrders(t).map(o => [o.id, o.state]))

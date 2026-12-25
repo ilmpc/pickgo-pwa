@@ -180,7 +180,14 @@ export function createApp(store: Store, push: Push, cfg: Config) {
     if (s.snapshot) s.snapshot[`${o.taskId}/${o.id}`] = { state: o.state, held: !!m.stop(o) && o.state !== 'CANCELED', number: o.number, url: orderUrl(o.taskId, o.id) }
   }
 
-  app.get('/', c => go(c, c.var.s.last || '/tasks'))
+  app.get('/', async c => {
+    const s = c.var.s
+    const cr = await courier(s), lists = await cr.lists()
+    retainLists(s, cr, lists)
+    const way = m.deliveries(lists).filter(t => !t.rework).flatMap(t => t.orders.filter(m.travelling))
+    const o = way.find(x => orderUrl(x.taskId, x.id) === s.last) || m.nextStop(way)
+    return go(c, o ? orderUrl(o.taskId, o.id) : s.last || '/tasks')
+  })
 
   // ---- Смена ----
   /** Часовой пояс телефона ставит app.js. */
@@ -262,12 +269,14 @@ export function createApp(store: Store, push: Push, cfg: Config) {
     return html(c, <v.TasksPage ctx={ctx(s, '/tasks')} lists={lists} notices={notices} stale={stale} offShift={shift ? !shift.active : false} />)
   })
 
-  app.get('/tasks/:t', async c => {
-    const s = c.var.s, cr = await courier(s), t = await cr.task(c.req.param('t'))
-    cards.sync(cr, [t], t.id)
-    s.last = c.req.path
-    return html(c, <v.TaskPage ctx={ctx(s, '/tasks')} task={t} tasks={cr.tasks} cells={await cellsFor(cr, t.orders)} />)
+  // Только идентификаторы текущего рейса. Никаких данных карточек в сессии.
+  const stops = new Set<string>()
+  app.post('/current', async c => {
+    const { url } = await c.req.json()
+    if (stops.has(url)) c.var.s.last = url
+    return c.json({ ok: true })
   })
+  app.get('/tasks/:t', trip)
   /** Ячейки нужны только на погрузке. null — список не получен. */
   async function cellsFor(cr: Courier, orders: m.Order[]) {
     const ids = orders.filter(o => m.pickingUp(o, cr.tasks)).map(o => o.id)
@@ -277,20 +286,29 @@ export function createApp(store: Store, push: Push, cfg: Config) {
 
   app.post('/tasks/:t/depart', async c => {
     const s = c.var.s, cr = await courier(s), t = await cr.task(c.req.param('t')), url = '/tasks/' + enc(t.id)
-    const active = t.orders.filter(o => !m.CLOSED.includes(o.state)), going = active.filter(o => m.allowed(o, cr.tasks).includes('depart'))
-    const cells = await cellsFor(cr, going), wait = active.filter(o => !going.includes(o) && !['DELIVERING', 'WAITING_CLIENT'].includes(o.state) || left(cells, o.id))
-    if (!going.length) return go(c, url, { text: 'Все погруженные заказы уже в пути' })
+    const { docs, bags, manifest } = await c.req.parseBody()
+    if (manifest && manifest !== m.manifest(t)) return go(c, url, { bad: true, text: 'Состав рейса изменился. Проверьте заказы' })
+    if (t.id !== c.req.param('t')) throw new RpcError('bad', v.GONE)
+    const active = m.loadingOrders(t), going = active.filter(o => m.allowed(o, cr.tasks).includes('depart'))
+    const cells = await cellsFor(cr, going), wait = active.filter(o => !going.includes(o) || left(cells, o.id))
+    if (!active.length) return go(c, url, { text: 'Все погруженные заказы уже в пути' })
     if (wait.length) return go(c, url, { bad: true, text: 'Ещё не погружены: № ' + wait.map(o => m.shortNumber(o.number)).join(', № ') })
-    const { docs, bags } = await c.req.parseBody()
     if (!cells && !bags) return go(c, url, { bad: true, text: 'Ячейки не загрузились. Подтвердите, что все пакеты у вас' })
-    if (going.some(o => o.b2b) && !docs) return go(c, url, { bad: true, text: 'Подтвердите, что взяли документы для B2B' })
+    const details = await Promise.all(going.map(o => cr.order(t.id, o.id)))
+    for (const [i, detail] of details.entries()) {
+      const listed = going[i]!
+      const check = { ...detail, paid: detail.paid ?? listed.paid }
+      if (check.id !== listed.id || check.state !== listed.state || !m.allowed(check, cr.tasks).includes('depart'))
+        return go(c, url, { bad: true, text: m.stop(check) || 'Состояние заказа изменилось. Проверьте рейс' })
+    }
+    if ([...going, ...details].some(o => o.b2b) && !docs) return go(c, url, { bad: true, text: 'Подтвердите, что взяли документы для B2B' })
     let failed: string[] = []
     const bad = await command(s, 'task ' + t.id, 'depart', async () => { failed = await cr.departAll(t) })
     const fresh = await cr.task(t.id)
     fresh.orders.forEach(o => remember(s, o))
     // Часть заказов могла не уехать, даже если вызов прошёл без ошибки.
-    failed = [...new Set([...failed, ...fresh.orders.filter(o => going.some(g => g.id === o.id) && m.allowed(o, cr.tasks).includes('depart')).map(o => o.number)])]
-    return go(c, url, bad || (failed.length ? { bad: true, text: `Не удалось начать доставку: № ${failed.map(m.shortNumber).join(', № ')}. Нажмите «Выехать» ещё раз` } : { text: 'Вы начали доставку' }))
+    failed = [...new Set([...failed, ...going.filter(g => !fresh.orders.some(o => g.id === o.id && ['DELIVERING', 'WAITING_CLIENT'].includes(o.state))).map(o => o.number)])]
+    return go(c, url, bad || (failed.length ? { bad: true, text: `Не удалось начать доставку: № ${failed.map(m.shortNumber).join(', № ')}. Проверьте статус перед повтором` } : { text: 'Вы начали доставку' }))
   })
 
   type Loaded = { cr: Courier, o: m.Order, task: m.Task | null, url: string, gone: boolean }
@@ -299,7 +317,10 @@ export function createApp(store: Store, push: Push, cfg: Config) {
     const [o, task] = await Promise.all([display ? cards.read(cr, t, id) : cr.order(t, id), cr.task(t).catch(e => { if (e instanceof RpcError && e.kind === 'rpc') return null; throw e })])
     // Признак оплаты приходит в краткой карточке рейса.
     const order = o.paid === null ? { ...o, paid: task?.orders.find(x => x.id === id)?.paid ?? null } : o
-    const gone = !m.CLOSED.includes(o.state) && !task?.orders.some(x => x.id === id)
+    const listed = task?.orders.find(x => x.id === id)
+    const gone = !listed || task?.id !== t
+    if (listed && c.req.method !== 'GET' && (listed.state !== o.state || listed.paid === false && !m.stop(order) && o.state !== 'RETURNING'))
+      throw new RpcError('bad', 'Данные заказа изменились. Проверьте статус и оплату')
     if (gone || m.CLOSED.includes(order.state)) cards.invalidate('order ' + id)
     if (gone && c.req.method !== 'GET') throw new RpcError('bad', v.GONE)
     const url = orderUrl(t, id)
@@ -326,20 +347,56 @@ export function createApp(store: Store, push: Push, cfg: Config) {
     return c.redirect(v.mapUrl(o), 302)
   })
 
-  app.get(O, async c => {
-    const t = c.req.param('t')!, id = c.req.param('o')!, entry = cards.get(t, id)
-    if (entry?.order && !c.req.header('X-Order-Fresh') && !flashes.has(c.var.s.id)) {
-      c.var.s.last = orderUrl(t, id)
-      return html(c, <v.OrderPage ctx={ctx(c.var.s, '/tasks')} o={entry.order} task={null} tasks={entry.tasks}
-        cells={[]} preview={true} multi={entry.multi} />)
+  async function trip(c: C) {
+    const s = c.var.s, t = c.req.param('t')!, id = c.req.param('o')
+    const entry = id && cards.get(t, id)
+    if (entry && entry.order && !c.req.query('row') && !c.req.header('X-Order-Fresh') && !flashes.has(s.id)) {
+      return html(c, <v.TripPage ctx={ctx(s, '/tasks')} orders={[entry.order]} tasks={entry.tasks} index={0} preview />)
     }
-    const { cr, o, task, url, gone } = await load(c, true)
-    c.var.s.last = gone ? '' : url
-    if (!gone) remember(c.var.s, o)
-    const cells = await cellsFor(cr, [o])
-    return html(c, <v.OrderPage ctx={ctx(c.var.s, '/tasks')} o={o} task={task} tasks={cr.tasks} cells={cells && (cells.get(o.id) || [])} gone={gone} />)
-  })
-
+    const cr = await courier(s)
+    const task = await cr.task(t).catch(e => {
+      if (e instanceof RpcError && e.kind === 'rpc' && /нет в|not found|не найден/i.test(e.message)) return null
+      throw e
+    })
+    if (!task || task.id !== t || !task.orders.length || id && !task.orders.some(o => o.id === id)) {
+      s.last = ''
+      if (id) cards.invalidate('order ' + id)
+      return html(c, <v.Missing ctx={ctx(s, '/tasks')} />)
+    }
+    if (!id && m.loadingOrders(task).length) { s.last = '/tasks/' + enc(t); return pickup(c, task) }
+    const current = task.orders.find(x => x.id === id) || m.nextStop(task.orders) || task.orders[0]!
+    s.last = orderUrl(t, current.id)
+    const orders = m.travelling(current) || m.CLOSED.includes(current.state) ? task.orders : [current]
+    stops.clear()
+    orders.forEach(o => stops.add(orderUrl(t, o.id)))
+    const counts = new Map<string, number>()
+    // Сохраняем порядок даже при отказе чтения одной соседней карточки.
+    let cursor = 0
+    const details = orders.slice()
+    const unavailable = new Set<string>()
+    await Promise.all(Array.from({ length: Math.min(3, orders.length) }, async () => {
+      while (cursor < orders.length) {
+        const i = cursor++, listed = orders[i]!
+        try {
+          const o = await cards.read(cr, t, listed.id)
+          details[i] = { ...o, paid: listed.paid === false ? false : o.paid ?? listed.paid }
+          if (listed.state !== o.state) {
+            unavailable.add(o.id)
+            if (m.CLOSED.includes(listed.state)) details[i]!.state = listed.state
+          }
+          if (listed.id === current.id) remember(s, details[i]!)
+          if (!m.CLOSED.includes(o.state)) counts.set(o.id, await cr.packages(o.id).catch(() => 0))
+        } catch (e) {
+          if (listed.id === current.id && !m.CLOSED.includes(listed.state)) throw e
+          unavailable.add(listed.id)
+        }
+      }
+    }))
+    const row = c.req.query('row')
+    return html(c, <v.TripPage ctx={ctx(s, '/tasks')} orders={details} tasks={cr.tasks} index={orders.indexOf(current)}
+      counts={counts} unavailable={unavailable} row={row && /^cell-\d+-\d+$/.test(row) ? row : ''} />)
+  }
+  app.get(O, trip)
   const DONE: Record<m.Action, string> = { take: 'Вы забираете заказ', extracted: 'Пакеты у вас', depart: 'Вы начали доставку', arrive: 'Клиент получит уведомление', deliver: 'Заказ вручён', handback: 'Ждём, пока сборщик примет возврат' }
   /** Переход статуса: сверка с экраном, запись, повторное чтение. */
   async function transition(c: C, a: m.Action, l: Loaded, form: Record<string, any>) {
@@ -353,32 +410,39 @@ export function createApp(store: Store, push: Push, cfg: Config) {
       if (!cells && a === 'depart' && !form.bags) return go(c, url, { bad: true, text: 'Ячейки не загрузились. Подтвердите, что все пакеты у вас' })
     }
     if (a === 'depart' && o.b2b && !form.docs) return go(c, url, { bad: true, text: 'Подтвердите, что взяли документы' })
+    if (a === 'depart' && l.task && m.loadingOrders(l.task).some(x => x.id !== o.id))
+      return go(c, '/tasks/' + enc(o.taskId), { bad: true, text: 'Выехать можно только со всем рейсом' })
     const bad = await command(s, 'order ' + o.id, a, () => cr.setState(o, a))
     const fresh = await cr.order(o.taskId, o.id).catch(() => null)
     if (fresh) remember(s, { ...fresh, paid: fresh.paid ?? o.paid })
     if (bad) return go(c, url, bad)
-    if (a === 'take' && (await cellsFor(cr, fresh ? [fresh] : []))?.get(o.id)?.length) return go(c, url + '/pickup')
+    if (!fresh || fresh.state !== m.TARGET[a] && !(a === 'deliver' && ['FINISHED', 'RETURNING', 'RETURN_GOODS'].includes(fresh.state))) {
+      return go(c, url, { bad: true, text: 'Лента не подтвердила изменение. Проверьте статус перед повтором' })
+    }
+    if (a === 'take' || a === 'extracted') return go(c, '/tasks/' + enc(o.taskId), { text: DONE[a] })
     if (a === 'deliver') {
-      if (fresh && !m.CLOSED.includes(fresh.state)) return go(c, url, fresh.state === 'WAITING_CLIENT' ? { bad: true, text: 'Лента пока не подтвердила вручение' } : { text: 'Вручение подтверждено. Верните остальное сборщику' })
-      const more = l.task?.orders.some(x => x.id !== o.id && !m.CLOSED.includes(x.state))
-      return go(c, more ? '/tasks/' + enc(o.taskId) : '/tasks', { text: `Заказ № ${m.shortNumber(o.number)} вручён` })
+      const next = m.nextStop(l.task?.orders || [], o.id)
+      const partial = fresh.state === 'RETURNING'
+      return go(c, next ? orderUrl(o.taskId, next.id) : partial ? url : '/tasks',
+        { text: partial ? 'Вручение подтверждено. Верните остальное сборщику' : `Заказ № ${m.shortNumber(o.number)} вручён` })
     }
     return go(c, url, { text: DONE[a] })
   }
 
   // ---- Выдача из ячеек ----
-  async function pickup(c: C) {
-    const cr = await courier(c.var.s), task = await cr.task(c.req.param('t')!)
+  async function pickup(c: C, known?: m.Task) {
+    const cr = await courier(c.var.s), task = known || await cr.task(c.req.param('t')!)
+    cards.sync(cr, [task], task.id)
     const orders = task.orders.filter(o => m.pickingUp(o, cr.tasks))
     const [cells, packages] = await Promise.all([
-      cr.cells(orders.map(o => o.id)),
+      cellsFor(cr, orders),
       Promise.all(orders.map(o => cr.packages(o.id).catch(e => { if (e instanceof RpcError && e.kind === 'rpc') return 0; throw e }))),
     ])
-    const groups = orders.map((o, i) => ({ o, cells: cells.get(o.id) || [], packages: packages[i]! }))
-    return html(c, <v.PickupPage ctx={ctx(c.var.s, '/tasks')} task={task} groups={groups} tasks={cr.tasks} />)
+    const groups = orders.map((o, i) => ({ o, cells: cells?.get(o.id) || [], packages: packages[i]! }))
+    return html(c, <v.PickupPage ctx={ctx(c.var.s, '/tasks')} task={task} groups={groups} tasks={cr.tasks} manual={!cells} />)
   }
-  app.get('/tasks/:t/pickup', pickup)
-  app.get(O + '/pickup', pickup)
+  app.get('/tasks/:t/pickup', c => pickup(c))
+  app.get(O + '/pickup', c => pickup(c))
 
   type RowResult = { left?: number, message?: string, unknown?: boolean }
   app.post(O + '/pickup/row', async c => {
@@ -436,22 +500,18 @@ export function createApp(store: Store, push: Push, cfg: Config) {
   })
 
   // ---- Вручение и отказ ----
-  app.get(O + '/handover', async c => {
-    const { cr, o, url } = await load(c)
-    if (!m.allowed(o, cr.tasks).includes('deliver')) return go(c, url)
-    return html(c, <v.HandoverPage ctx={ctx(c.var.s, '/tasks')} o={o} url={url} />)
-  })
+  app.get(O + '/handover', trip)
   app.post(O + '/handover', async c => {
-    const l = await load(c), f = await c.req.parseBody(), back = l.url + '/handover'
+    const l = await load(c), f = await c.req.parseBody(), back = l.url
     if (l.o.atDoor && !f.door) return go(c, back, { bad: true, text: 'Сфотографируйте все пакеты и отметьте это' })
     if (l.o.b2b && !(f.copy && f.sign)) return go(c, back, { bad: true, text: 'Проверьте документы клиента' })
     if (l.o.items.length && l.o.items.every(i => i.returned >= i.total)) return go(c, l.url + '/return', { bad: true, text: 'Клиент отказался от всех товаров. Оформите полный возврат' })
     return transition(c, 'deliver', l, f)
   })
   app.get(O + '/return', async c => {
-    const { cr, o, url } = await load(c)
+    const { cr, o, url, task } = await load(c)
     if (!m.allowed(o, cr.tasks).includes('deliver')) return go(c, url)
-    return html(c, <v.ReturnPage ctx={ctx(c.var.s, '/tasks')} o={o} url={url} />)
+    return html(c, <v.ReturnPage orders={task?.orders || [o]} ctx={ctx(c.var.s, '/tasks')} o={o} url={url} />)
   })
   app.post(O + '/return', async c => {
     const { cr, o, url } = await load(c), f = await c.req.parseBody(), s = c.var.s
@@ -460,7 +520,7 @@ export function createApp(store: Store, push: Push, cfg: Config) {
       const bad = await command(s, 'order ' + o.id, 'return-all', () => cr.returnAll(o))
       const fresh = await cr.order(o.taskId, o.id).catch(() => null)
       if (fresh) remember(s, fresh)
-      return go(c, url, bad || { text: 'Полный возврат оформлен. Верните товары сборщику' })
+      return go(c, url, bad || (fresh?.state === 'RETURNING' ? { text: 'Полный возврат оформлен. Верните товары сборщику' } : { bad: true, text: 'Возврат не подтверждён. Проверьте статус' }))
     }
     const back = url + '/return', i = o.items.find(i => i.sku === f.sku), refused = Number(f.refused)
     if (!i || !i.editable || String(i.returned) !== f.was) return go(c, back, { bad: true, text: 'Состав уже изменился. Проверьте список' })
