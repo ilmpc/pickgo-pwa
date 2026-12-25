@@ -1,4 +1,4 @@
-import { ShiftTotals, currentWindow, day, remaining, rentals, timestamp, type Totals } from './earnings'
+import { ShiftTotals, currentWindow, day, estimate, forecast, remaining, rentals, rentalStart, timestamp, type Totals } from './earnings'
 import { Hono, type Context } from 'hono'
 import { getCookie } from 'hono/cookie'
 import type { Store, Session } from './db'
@@ -212,16 +212,31 @@ export function createApp(store: Store, push: Push, cfg: Config) {
       if (revision !== version) return c.json({ amount: null })
       badge = { at: Date.now(), data }
     }
-    return c.json({ amount: badge.data ? v.rub(badge.data.total) : null })
+    const data = badge.data
+    if (!data) return c.json({ amount: null })
+    const { total, used } = estimate(data.count, data.weight, data.rental, [], data.from, Date.now())
+    return c.json({ amount: v.rub(total), warning: v.rentalWarning(used) })
   })
   app.post('/shift/rental', async c => {
     const f = await c.req.parseBody(), key = String(f.key), from = Number(f.from)
     const raw = String(f.mileage || '').trim().replace(',', '.')
-    if (!badge?.data || from !== badge.data.from || !rentals.some(x => x.key === key) || raw && !/^\d{1,4}(?:\.\d{1,2})?$/.test(raw))
+    const start = f.start ? rentalStart(String(f.start), from) : from
+    if (!Number.isFinite(start) || start > Date.now() || !badge?.data || from !== badge.data.from || !rentals.some(x => x.key === key) || raw && !/^\d{1,4}(?:\.\d{1,2})?$/.test(raw))
       return go(c, '/shift', { bad: true, text: 'Проверьте смену, пакет и пробег' })
-    store.setRental(from, { key, mileage: raw ? Number(raw) : null })
+    store.setRental(from, { key, start, mileage: raw ? Number(raw) : null })
     resetBadge()
     return go(c, '/shift')
+  })
+  // Локальный прогноз не обращается к Ленте и не записывает введённые значения.
+  app.get('/shift/forecast', c => {
+    const d = badge?.data, q = c.req.query(), now = Date.now()
+    if (!d || d.from !== Number(q.from)) return c.json({ error: 'Сверьте смену жестом вниз' })
+    const orders = Number(q.orders), minutes = q.minutes ? Number(q.minutes) : null, km = Number((q.km || '0').replace(',', '.'))
+    if (!Number.isInteger(orders) || orders < 1 || orders > 100 || minutes !== null && (!Number.isInteger(minutes) || minutes < 0 || minutes > 1440)
+      || !Number.isFinite(km) || km < 0 || km > 2000) return c.json({ error: 'Проверьте число заказов, минуты и километры' })
+    const f = forecast(d.rental, d.from, now, d.count, orders, minutes, km)
+    const result = estimate(d.count, d.weight, d.rental, [], d.from, now)
+    return c.json(v.projection(f, result))
   })
   app.get('/shift', async c => {
     const s = c.var.s

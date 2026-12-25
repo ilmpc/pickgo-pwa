@@ -878,7 +878,7 @@ for (const branch of ['tasks','orders'] as const) test('текущее и нас
   expect(await r.act('/shift/rental', { from, key: 'none' })).toContain('≈ 240 ₽')
   expect(await r.get('/shift/estimate')).toContain('240 ₽')
   expect(await r.act('/shift/rental', { from, key:'6/50', mileage:'-1' })).toContain('Проверьте смену')
-  expect(await r.act('/shift/rental', { from, key:'8/50', mileage:'51,5' })).toContain('1 557,05 ₽')
+  expect(await r.act('/shift/rental', { from, key:'8/50', mileage:'51,5' })).toContain('-16,05 ₽')
   expect(await r.get('/shift/past')).not.toContain('shift=9003')
 })
 
@@ -917,3 +917,27 @@ for (const branch of ['tasks','orders'] as const) {
     expect((await r.fresh(A)).split('<details')[0]).toContain('Нет номера сборщика')
   })
 }
+
+test('прогноз не пишет в журнал, не меняет пакет и не обращается к Ленте', async () => {
+  const d = demoState('orders')
+  await startShift(demoCall(d), { end: '23:59' })
+  d.started = Date.now() - 460 * 60000
+  let calls = 0
+  const r = rig({ write: true, fetch: (method, p) => {
+    calls++
+    return method === 'authTokenGet' ? { token: 'T' } : demoCall(d)(method, p)
+  } })
+  const page = await r.get('/shift')
+  const from = page.match(/name="from" value="(\d+)"/)![1]!
+  expect(page).toContain('Остаться ещё?')
+  const before = calls
+  const path = '/shift/forecast?from=' + from + '&orders=1&minutes=90&km=50'
+  const f = JSON.parse(await r.get(path))
+  expect(f.gain).toContain('-98,8')
+  expect(f.paid).toContain('Пробег не учтён')
+  expect(f.compare).toContain('12/100')
+  expect(JSON.parse(await r.get(path.replace('orders=1', 'orders=-1'))).error).toBeDefined()
+  expect(calls).toBe(before)
+  expect(r.store.rental(Number(from))).toEqual({ key: '8/50', mileage: null })
+  expect(r.store.db.query('SELECT COUNT(*) n FROM journal').get()).toEqual({ n: 0 })
+})

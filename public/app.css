@@ -177,3 +177,12 @@ dialog button+button{margin-top:8px}
 .phone svg{flex:none;width:21px;height:21px}
 .pickup-stops>div+div{margin-top:12px;padding-top:8px;border-top:1px solid var(--line)}
 .pickup-stops .stop{padding-top:0}
+.allowance{margin:12px 0 0;font-weight:700}
+.rental-alert{font-weight:700;background:var(--warnbg);color:var(--warn)}
+.forecast form{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;font-size:15px}
+.forecast .person{margin:12px 0 6px;padding-top:10px;border-top:1px solid var(--line)}
+.forecast output{font-size:23px;font-weight:750}
+.forecast small{display:block;margin-top:8px}
+.forecast p{font-size:15px}
+.estimate[data-warning]{display:grid;justify-items:end}
+.estimate[data-warning]:after{content:attr(data-warning);font-size:12px;color:var(--warn)}

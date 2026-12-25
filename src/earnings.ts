@@ -4,30 +4,64 @@ import * as m from './model'
 
 // СПб. Все ставки в рублях. Пробег смены не равен оплачиваемому плечу заказа.
 export const rates = {
-  order: 240, medium: 63, heavy: 110, extra: 196, freeKm: 5, km: 16, excess: 10.7,
+  order: 240, medium: 63, heavy: 110, extra: 196, freeKm: 5, km: 16, excess: 10.7, minute: 4.84,
   packages: [
-    // часы, километры, цена без НДС, компенсация
+    // часы, километры, цена, компенсация
     [2, 50, 1145, 400], [6, 50, 1382, 600], [6, 100, 1915, 600],
     [8, 50, 1541, 700], [8, 100, 2074, 700], [8, 120, 2287, 700],
     [12, 100, 2391, 1000], [12, 120, 2604, 1000], [14, 100, 2550, 1000], [14, 120, 2763, 1000],
   ] as const,
 }
-export const rentals = [{ key: 'none', name: 'Без аренды', km: 0, cost: 0, refund: 0 },
-  ...rates.packages.map(([h, km, cost, refund]) => ({ key: h + '/' + km, name: `Kia Rio · ${h} ч / ${km} км`, km, cost, refund }))]
-export type Rental = { key: string, mileage: number | null }
+export const rentals = [{ key: 'none', name: 'Без аренды', hours: 0, km: 0, cost: 0, refund: 0 },
+  ...rates.packages.map(([h, km, cost, refund]) => ({ hours: h, key: h + '/' + km, name: `Kia Rio · ${h} ч / ${km} км`, km, cost, refund }))]
+export type Rental = { key: string, start?: number, mileage: number | null }
 export const defaultRental: Rental = { key: '8/50', mileage: null }
 export const bonus = (kg: number) => kg > 75 ? rates.extra : kg >= 40 ? rates.heavy : kg >= 20 ? rates.medium : 0
 const round = (n: number) => Math.round(n * 100) / 100
-export function estimate(count: number, weight: number, rental: Rental, distances: (number | null)[] = []) {
+export function usage(rental: Rental, from: number, now: number) {
   const pkg = rentals.find(x => x.key === rental.key)!
-  const orders = count * rates.order, refund = pkg.refund
-  const extra = pkg.cost ? Math.max(0, (rental.mileage ?? 0) - pkg.km) * rates.excess : 0
-  const rent = round(pkg.cost + extra)
-  const distancePay = round(distances.reduce<number>((sum, km) => sum + Math.max(0, (km ?? 0) - rates.freeKm) * rates.km, 0))
-  const total = round(orders + weight + distancePay + refund - rent)
-  return { orders, weight, distancePay, rent, refund, total, needed: total > 0 ? 0 : Math.floor(-total / rates.order) + 1 }
+  const elapsed = Math.max(0, Math.floor((now - (rental.start ?? from)) / 60000))
+  const left = Math.max(0, pkg.hours * 60 - elapsed)
+  const kmLeft = rental.mileage === null ? null : round(Math.max(0, pkg.km - rental.mileage))
+  const minutesOver = pkg.cost ? Math.max(0, elapsed - pkg.hours * 60) : 0
+  const kmOver = pkg.cost ? round(Math.max(0, (rental.mileage ?? 0) - pkg.km)) : 0
+  return { pkg, elapsed, left, kmLeft, minutesOver, kmOver,
+    minuteCost: round(minutesOver * rates.minute), kmCost: round(kmOver * rates.excess) }
 }
 
+export function estimate(count: number, weight: number, rental: Rental, distances: (number | null)[] = [], from = 0, now = from) {
+  const used = usage(rental, from, now)
+  const orders = count * rates.order, refund = used.pkg.refund
+  const rent = round(used.pkg.cost + used.minuteCost + used.kmCost)
+  const distancePay = round(distances.reduce<number>((sum, km) => sum + Math.max(0, (km ?? 0) - rates.freeKm) * rates.km, 0))
+  const total = round(orders + weight + distancePay + refund - rent)
+  return { orders, weight, distancePay, rent, refund, total, used, needed: total > 0 ? 0 : Math.floor(-total / rates.order) + 1 }
+}
+
+export function forecast(rental: Rental, from: number, now: number, count: number, orders: number, minutes: number | null, km: number) {
+  const used = usage(rental, from, now), { pkg } = used
+  const average = count ? Math.ceil(Math.max(0, now - from) / 60000 / count) : null
+  const duration = minutes ?? (average === null ? null : average * orders)
+  if (duration === null) return { average, duration, gain: null, comparison: null }
+  const paidMinutes = pkg.cost ? Math.max(0, duration - used.left) : 0
+  const paidKm = !pkg.cost || used.kmLeft === null ? 0 : round(Math.max(0, km - used.kmLeft))
+  const gain = round(orders * rates.order - paidMinutes * rates.minute - paidKm * rates.excess)
+  // Сравниваем полную стоимость за один и тот же интервал, включая уже накопленный перерасход.
+  const next = pkg.cost && rentals.find(x => x.hours > pkg.hours && x.km >= pkg.km)
+  const net = (key: string) => {
+    const end = usage({ ...rental, key, mileage: rental.mileage === null ? null : rental.mileage + km }, from, now + duration * 60000)
+    return end.pkg.cost - end.pkg.refund + end.minuteCost + end.kmCost
+  }
+  const comparison = next ? { ...next, saving: round(net(pkg.key) - net(next.key)) } : null
+  return { average, duration, paidMinutes, paidKm, gain, comparison }
+}
+
+// Время на часах относится к ближайшим к началу смены суткам.
+export function rentalStart(clock: string, from: number) {
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(clock)) return NaN
+  const start = timestamp(day(from) + ' ' + clock)
+  return start + Math.round((from - start) / 864e5) * 864e5
+}
 export const day = (ms: number) => new Date(ms).toLocaleDateString('sv-SE', { timeZone: 'Europe/Moscow' })
 export function timestamp(value: string) {
   const iso = value.trim().replace(' ', 'T')
@@ -120,7 +154,7 @@ export class ShiftTotals {
     }
     const trips = stats.trips ?? (verified.length === count && verified.every(x => x.trip) ? new Set(verified.map(x => x.trip)).size : null)
     const rental = this.store.rental(from)
-    return { from, stats, count, trips, incomplete, rental, ...estimate(count, weight, rental) }
+    return { from, stats, count, trips, incomplete, rental, ...estimate(count, weight, rental, [], from, now) }
   }
 }
 

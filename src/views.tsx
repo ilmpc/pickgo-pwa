@@ -1,4 +1,4 @@
-import { rates, rentals, type Totals } from './earnings'
+import { rates, rentals, forecast, type estimate, type Totals } from './earnings'
 import { VERSION } from './static'
 import type { Child } from 'hono/jsx'
 import type { Shift } from './courier'
@@ -132,11 +132,36 @@ function ShiftTabs({ past = false }: { past?: boolean }) {
   </div>
 }
 
-export const rub = (n: number) => n.toLocaleString('ru-RU', { maximumFractionDigits: 2 }) + ' ₽'
+export const rub = (n: number) => (n || 0).toLocaleString('ru-RU', { maximumFractionDigits: 2 }) + ' ₽'
+
+export function rentalWarning(used: Totals['used']) {
+  if (!used.pkg.cost || used.left > 30) return ''
+  return used.left ? `Аренда · осталось ${used.left} мин` : 'Пакет истёк · ' + rub(rates.minute) + '/мин'
+}
+const kmText = (km: number) => km.toLocaleString('ru-RU', { maximumFractionDigits: 2 }) + ' км'
+export function projection(f: ReturnType<typeof forecast>, result: ReturnType<typeof estimate>) {
+  const { used, needed } = result, comparison = f.comparison
+  return {
+    total: '≈ ' + rub(result.total),
+    profit: needed ? `До плюса ещё ${plural(needed, 'заказ', 'заказа', 'заказов')} по базовой ставке` : 'В плюсе',
+    warning: rentalWarning(used),
+    left: `Осталось ${Math.floor(used.left / 60)} ч ${used.left % 60} мин` + (used.kmLeft === null ? '' : ' · ' + kmText(used.kmLeft)),
+    overTime: rub(-used.minuteCost), overKm: used.kmLeft === null ? '—' : rub(-used.kmCost),
+    timeLabel: 'Сверх пакета · ' + used.minutesOver + ' мин',
+    kmLabel: used.kmLeft === null ? 'Перепробег' : 'Сверх пакета · ' + kmText(used.kmOver),
+    average: f.average === null ? 'Пока нет вручений. Укажите минуты вручную.' : `Оценка по смене с ожиданием — ${f.average} мин на заказ.`,
+    duration: f.duration, gain: f.gain === null ? 'Укажите время' : (f.gain > 0 ? '+' : '') + rub(f.gain),
+    paid: f.gain === null ? '' : `Сверх пакета: ${f.paidMinutes} мин` + (used.kmLeft === null ? '. Пробег не учтён.' : ' · ' + kmText(f.paidKm!)),
+    compare: comparison ? `Если бы взял сразу ${comparison.key} (${rub(comparison.cost)}, компенсация ${rub(comparison.refund)}), к сдаче машины ` +
+      (comparison.saving === 0 ? 'затраты были бы такими же.' : `вышло бы на ${rub(Math.abs(comparison.saving))} ${comparison.saving > 0 ? 'дешевле' : 'дороже'}.`) : '',
+  }
+}
 
 function Earnings({ data: d, left }: { data: Totals, left: number | null }) {
-  const pkg = rentals.find(x => x.key === d.rental.key)!
+  const pkg = d.used.pkg
+  const p = projection(forecast(d.rental, d.from, Date.now(), d.count, 1, null, 0), d)
   return <>
+    {pkg.cost > 0 && <p class="flash rental-alert" role="status" data-calc="warning" hidden={!p.warning}>{p.warning}</p>}
     <section class="card shift-counts" aria-label="За смену">
       <div><strong>{d.count}</strong>Вручено</div>
       {left !== null && <div><strong>{left}</strong>Осталось</div>}
@@ -145,29 +170,48 @@ function Earnings({ data: d, left }: { data: Totals, left: number | null }) {
         d.count > d.stats.delivered ? `По карточкам Ленты. В сводке пока ${d.stats.delivered}.` : 'По сводке Ленты'}</small>
     </section>
     <section class="card earnings">
-      <div class="person"><h2>За смену</h2><strong>≈ {rub(d.total)}</strong></div>
-      <p>{d.needed ? `До плюса ещё ${plural(d.needed, 'заказ', 'заказа', 'заказов')} по базовой ставке` : 'В плюсе'}</p>
+      <div class="person"><h2>За смену</h2><strong data-calc="total">{p.total}</strong></div>
+      <p data-calc="profit">{p.profit}</p>
       <dl>
         <dt>{d.count} × {rub(rates.order)}</dt><dd>{rub(d.orders)}</dd>
         <dt>За вес</dt><dd>+{rub(d.weight)}</dd>
         <dt>Пробег Ленты</dt><dd>{d.stats.km === null ? '—' : d.stats.km.toLocaleString('ru-RU') + ' км'}</dd>
         <dt>Доплата за км</dt><dd>{rub(d.distancePay)}</dd>
-        <dt>Аренда</dt><dd>{rub(-d.rent)}</dd>
+        <dt>Аренда</dt><dd>{rub(-pkg.cost)}</dd>
+        {pkg.cost > 0 && <>
+          <dt data-calc="timeLabel">{p.timeLabel}</dt><dd data-calc="overTime">{p.overTime}</dd>
+          <dt data-calc="kmLabel">{p.kmLabel}</dt><dd data-calc="overKm">{p.overKm}</dd>
+        </>}
         <dt>Компенсация</dt><dd>+{rub(d.refund)}</dd>
       </dl>
       <small>Нет километража по заказам. Свыше {rates.freeKm} км — {rates.km} ₽/км.</small>
       {d.incomplete && <small>Вес известен не для всех заказов. В группе 40+ доплата за вес свыше 75 кг учтена только по известным карточкам.</small>}
+      {pkg.cost > 0 && <p class="allowance" data-calc="left">{p.left}</p>}
       {pkg.cost > 0 && d.rental.mileage === null && <small>Перепробег аренды не учтён. Укажите пробег машины в настройках.</small>}
       <details><summary class="link">{pkg.name} · изменить</summary>
         <form class="stack" method="post" action="/shift/rental">
           <input type="hidden" name="from" value={d.from} />
           <label>Пакет на эту смену<select name="key">{rentals.map(x => <option value={x.key} selected={x.key === d.rental.key}>{x.name}{x.cost ? ' · ' + rub(x.cost) : ''}</option>)}</select></label>
-          <label>Пробег машины за смену, км<input name="mileage" inputmode="decimal" placeholder="Не указан" value={d.rental.mileage ?? ''} /></label>
-          <small>Сверх пакета — {rub(rates.excess)}/км</small>
+          <label>Начало аренды, МСК<input type="time" required name="start" value={time(d.rental.start ?? d.from)} /></label>
+          <label>Пробег с начала аренды, км<input name="mileage" inputmode="decimal" placeholder="Не указан" value={d.rental.mileage ?? ''} /></label>
+          <small>Сверх пакета — {rub(rates.minute)}/мин и {rub(rates.excess)}/км</small>
           <button>Сохранить на смену</button>
         </form>
       </details>
     </section>
+    {pkg.cost > 0 && <section class="card forecast">
+      <h2>Остаться ещё?</h2>
+      <form data-forecast hx-boost="false">
+        <input type="hidden" name="from" value={d.from} />
+        <label>Заказов<input name="orders" type="number" min="1" max="100" inputmode="numeric" value="1" /></label>
+        <label>Минут<input name="minutes" type="number" min="0" max="1440" inputmode="numeric" value={p.duration ?? ''} /></label>
+        <label>Ещё км<input name="km" inputmode="decimal" value="0" /></label>
+      </form>
+      <small>До сдачи машины. <span data-calc="average">{p.average}</span></small>
+      <div class="person"><strong>Прибавка</strong><output aria-live="polite" data-calc="gain">{p.gain}</output></div>
+      <p data-calc="paid">{p.paid}</p>
+      <small data-calc="compare">{p.compare}</small>
+    </section>}
   </>
 }
 

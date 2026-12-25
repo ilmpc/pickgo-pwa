@@ -1,5 +1,5 @@
 import { test, expect } from 'bun:test'
-import { bonus, currentWindow, defaultRental, estimate, metrics, receipt, remaining, shiftStart, ShiftTotals, timestamp } from './earnings'
+import { bonus, forecast, rentalStart, usage, currentWindow, defaultRental, estimate, metrics, receipt, remaining, shiftStart, ShiftTotals, timestamp } from './earnings'
 import { Store } from './db'
 import { Courier } from './courier'
 import { order } from './model'
@@ -72,4 +72,37 @@ test('при недоступности Ленты резервный журна
     db.db.run("INSERT INTO journal VALUES(?, 'me', ?, ?, 'ok')", [now - hours * 3600000, 'order ' + id, action])
   const data = await new ShiftTotals(db).read(null, 'me', { start: '22:30' } as any, now)
   expect(data).toMatchObject({ count: 1, incomplete: true, trips: null, stats: { delivered: null }, total: -601 })
+})
+
+test('точная граница 8/50, предупреждение и перерасход аренды', () => {
+  const pkg = { ...defaultRental, mileage: 50 }
+  expect(usage(pkg, 0, 450 * 60000)).toMatchObject({ left: 30, kmLeft: 0 })
+  expect(usage(pkg, 0, 480 * 60000)).toMatchObject({ left: 0, kmLeft: 0, minuteCost: 0, kmCost: 0 })
+  const over = estimate(4, 0, { ...pkg, mileage: 51 }, [], 0, 481 * 60000)
+  expect(over.used).toMatchObject({ minuteCost: 4.84, kmCost: 10.7 })
+  expect(over.total).toBe(103.46)
+  expect(usage({ ...pkg, start: 60000 }, 0, 481 * 60000).minuteCost).toBe(0)
+  expect(rentalStart('23:30', timestamp('2026-12-25 01:00'))).toBe(timestamp('2026-12-24 23:30'))
+})
+
+test('оценка ожидания и частично платные минуты и километры, сравнение с 12/100', () => {
+  const f = forecast({ ...defaultRental, mileage: 48 }, 0, 470 * 60000, 10, 1, 25, 5)
+  expect(f).toMatchObject({ average: 47, duration: 25, paidMinutes: 15, paidKm: 3, gain: 135.3 })
+  expect(f.comparison).toMatchObject({ key: '12/100', saving: -445.3 })
+  expect(forecast(defaultRental, 0, 470 * 60000, 10, 2, null, 50)).toMatchObject({ duration: 94, paidMinutes: 84, paidKm: 0, gain: 73.44 })
+  expect(forecast(defaultRental, 0, 470 * 60000, 0, 1, null, 0).gain).toBeNull()
+})
+
+test('уже оплаченный перерасход не вычитается второй раз, отрицательная прибавка', () => {
+  const f = forecast({ ...defaultRental, mileage: 60 }, 0, 500 * 60000, 8, 1, 60, 3)
+  expect(f).toMatchObject({ paidMinutes: 60, paidKm: 3, gain: -82.5 })
+  expect(forecast({ ...defaultRental, key: 'none' }, 0, 500 * 60000, 8, 1, 60, 3).gain).toBe(240)
+})
+
+test('предупреждение только за 30 минут и после окончания аренды', async () => {
+  const { rentalWarning } = await import('./views')
+  expect(rentalWarning(usage(defaultRental, 0, 449 * 60000))).toBe('')
+  expect(rentalWarning(usage(defaultRental, 0, 450 * 60000))).toContain('30 мин')
+  expect(rentalWarning(usage(defaultRental, 0, 480 * 60000))).toContain('истёк')
+  expect(rentalWarning(usage({ key: 'none', mileage: null }, 0, 480 * 60000))).toBe('')
 })

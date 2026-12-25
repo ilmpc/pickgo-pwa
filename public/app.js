@@ -268,13 +268,16 @@ async function refreshCard(banner) {
 function ready() {
   const app = $('#app'), banner = $('[data-card-refresh]')
   if (app) setupTrip(app)
+  const forecast = $('[data-forecast]', app)
+  if (forecast) setupForecast(forecast)
   const badge = $('[data-estimate]', app)
   if (badge && !badge.dataset.loaded) {
     badge.dataset.loaded = '1'
-    fetch('/shift/estimate', { cache: 'no-store' }).then(r => r.json()).then(({ amount }) => {
+    fetch('/shift/estimate', { cache: 'no-store' }).then(r => r.json()).then(({ amount, warning }) => {
       if (!amount || !badge.isConnected) return
       badge.textContent = '≈ ' + amount
       badge.setAttribute('aria-label', 'За смену примерно ' + amount)
+      if (warning) badge.dataset.warning = warning
       badge.hidden = false
     }).catch(() => {})
   }
@@ -590,3 +593,42 @@ function setupTrip(app) {
   }
   controls()
 }
+// Пересчёт не заменяет форму и не отправляет настройки аренды.
+function setupForecast(form) {
+  if (form.dataset.bound) return
+  form.dataset.bound = '1'
+  let timer, revision = 0, manual = false
+  const minutes = form.elements.minutes
+  async function update() {
+    if (!form.isConnected || document.hidden) return
+    const id = ++revision, params = new URLSearchParams(new FormData(form))
+    if (!manual) params.delete('minutes')
+    try {
+      const res = await fetch('/shift/forecast?' + params, { cache: 'no-store', signal: AbortSignal.timeout(10000) })
+      const data = await res.json()
+      if (id !== revision || !form.isConnected) return
+      if (data.error) throw Error()
+      if (!manual && document.activeElement !== minutes) minutes.value = data.duration ?? ''
+      for (const el of document.querySelectorAll('[data-calc]')) {
+        const key = el.dataset.calc
+        el.textContent = data[key]
+        if (key === 'warning') el.hidden = !data.warning
+      }
+    } catch {
+      if (id !== revision || !form.isConnected) return
+      $('[data-calc=gain]').textContent = '—'
+      $('[data-calc=paid]').textContent = 'Проверьте значения и связь'
+      $('[data-calc=compare]').textContent = ''
+    }
+  }
+  form.onsubmit = e => { e.preventDefault(); update() }
+  form.oninput = e => {
+    revision++
+    if (e.target === minutes) manual = !!minutes.value
+    clearTimeout(timer)
+    timer = setTimeout(update, 220)
+  }
+  form.refreshForecast = update
+}
+setInterval(() => $('[data-forecast]')?.refreshForecast?.(), 30000)
+document.addEventListener('visibilitychange', () => $('[data-forecast]')?.refreshForecast?.())
