@@ -69,7 +69,7 @@ summary.link::after{content:" ▾"}
 summary.link{display:block;line-height:44px}
 .destination{display:flex;align-items:center;gap:12px;margin:4px 0 10px}
 .destination p{flex:1;min-width:0;margin:0;line-height:1.35;white-space:pre-line;-webkit-user-select:text;user-select:text}
-.phone,.route{flex:none;display:grid;place-items:center;width:48px;height:48px;border-radius:15px;background:#e6ebe2;color:var(--dark)}
+.route{flex:none;display:grid;place-items:center;width:48px;height:48px;border-radius:15px;background:#e6ebe2;color:var(--dark)}
 .route:active{background:var(--lime)}
 .comment-dot{display:inline-block;width:12px;height:12px;margin-left:6px;border-radius:50%;vertical-align:1px;background:#ffcf24;border:1.5px solid #876100}
 .items{list-style:none;margin:0;padding:0}
@@ -161,3 +161,19 @@ dialog button+button{margin-top:8px}
 .cells li>a{text-decoration:none;min-height:44px}
 .cells li:target{background:#edf7ce}
 .sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+
+.estimate{display:flex;align-items:center;min-height:44px;padding:0 14px;border-radius:22px;background:var(--lime);font-weight:750;text-decoration:none}
+.shift-counts{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:8px;background:var(--dark);color:white}
+.shift-counts div{font-size:15px}
+.shift-counts strong{display:block;font-size:26px;line-height:1.15;font-variant-numeric:tabular-nums}
+.shift-counts div:first-child strong{font-size:42px;color:var(--lime)}
+.shift-counts small{width:100%;color:#dae9e1}
+.earnings .person strong{font-size:24px}
+.earnings dl{display:grid;grid-template-columns:1fr auto;gap:5px 8px;padding:12px 0;border-block:1px solid var(--line);font-size:16px}
+.earnings small{display:block;margin-top:8px}
+.earnings select{display:block;width:100%;padding:10px 6px;min-height:48px;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:12px;font:inherit}
+.earnings label{min-width:0}
+.phone{display:flex;align-items:center;justify-content:center;gap:8px;min-height:46px;padding:8px 12px;border-radius:14px;background:#e6ebe2;color:var(--dark);font-size:15px;font-weight:650;text-align:center;text-decoration:none}
+.phone svg{flex:none;width:21px;height:21px}
+.pickup-stops>div+div{margin-top:12px;padding-top:8px;border-top:1px solid var(--line)}
+.pickup-stops .stop{padding-top:0}

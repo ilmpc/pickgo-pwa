@@ -1,3 +1,4 @@
+import { ShiftTotals, currentWindow, day, remaining, rentals, timestamp, type Totals } from './earnings'
 import { Hono, type Context } from 'hono'
 import { getCookie } from 'hono/cookie'
 import type { Store, Session } from './db'
@@ -130,8 +131,8 @@ export function createApp(store: Store, push: Push, cfg: Config) {
 
   app.use('*', async (c, next) => {
     if (c.req.method !== 'GET' && c.req.header('origin') !== cfg.origin) return c.text('Forbidden', 403)
-    if (c.req.method === 'POST' && c.req.path.endsWith('/pickup/row')) {
-      // Строки не меняют сессию. Под общей блокировкой только вход.
+    if (c.req.method === 'POST' && c.req.path.endsWith('/pickup/row') || c.req.method === 'GET' && c.req.path === '/shift/estimate') {
+      // Строки и оценка заработка не меняют сессию. Под общей блокировкой только вход.
       c.set('s', await lock(ME, enter))
       return next()
     }
@@ -174,6 +175,7 @@ export function createApp(store: Store, push: Push, cfg: Config) {
       // Даже при потере ответа запись могла пройти. Старый запрос в фоне
       // не должен вернуть карточку в кеш после смены состояния.
       cards.invalidate(subject)
+      if (subject === 'shift' || action === 'deliver') resetBadge()
     }
   }
   const remember = (s: Session, o: m.Order) => {
@@ -195,10 +197,44 @@ export function createApp(store: Store, push: Push, cfg: Config) {
     const tz = getCookie(c, 'tz') || ''
     try { new Intl.DateTimeFormat('ru', { timeZone: tz }); return tz } catch { return 'Europe/Moscow' }
   }
+  const totals = new ShiftTotals(store)
+  let badge: { at: number, data: Totals | null } | undefined
+  let reading: Promise<Totals | null> | undefined
+  let revision = 0
+  function resetBadge() { badge = undefined; reading = undefined; revision++ }
+  // Значок догружается отдельно, чтобы сверка вручений не задерживала рейс и команды.
+  app.get('/shift/estimate', async c => {
+    const s = c.var.s
+    if (!badge || Date.now() - badge.at > 30000) {
+      const version = revision
+      reading ??= courier(s).then(cr => totals.read(cr, s.id)).finally(() => { if (revision === version) reading = undefined })
+      const data = await reading
+      if (revision !== version) return c.json({ amount: null })
+      badge = { at: Date.now(), data }
+    }
+    return c.json({ amount: badge.data ? v.rub(badge.data.total) : null })
+  })
+  app.post('/shift/rental', async c => {
+    const f = await c.req.parseBody(), key = String(f.key), from = Number(f.from)
+    const raw = String(f.mileage || '').trim().replace(',', '.')
+    if (!badge?.data || from !== badge.data.from || !rentals.some(x => x.key === key) || raw && !/^\d{1,4}(?:\.\d{1,2})?$/.test(raw))
+      return go(c, '/shift', { bad: true, text: 'Проверьте смену, пакет и пробег' })
+    store.setRental(from, { key, mileage: raw ? Number(raw) : null })
+    resetBadge()
+    return go(c, '/shift')
+  })
   app.get('/shift', async c => {
     const s = c.var.s
     if (!canWrite(s)) return html(c, <v.ShiftPage ctx={ctx(s, '/shift')} shift={null} />)
-    return html(c, <v.ShiftPage shift={await getShift(call(s), zone(c))} ctx={ctx(s, '/shift')} />)
+    const shift = await getShift(call(s), zone(c))
+    if (!shift.active) { resetBadge(); return html(c, <v.ShiftPage shift={shift} ctx={ctx(s, '/shift')} />) }
+    const cr = await courier(s).catch(() => null)
+    const [data, left] = await Promise.all([
+      totals.read(cr, s.id, shift), cr ? cr.lists().then(remaining).catch(() => null) : null,
+    ])
+    resetBadge()
+    badge = { at: Date.now(), data }
+    return html(c, <v.ShiftPage shift={shift} ctx={ctx(s, '/shift')} totals={data} left={left} />)
   })
   app.post('/shift', async c => {
     const s = c.var.s, f = await c.req.parseBody(), now = await getShift(call(s), zone(c))
@@ -416,11 +452,15 @@ export function createApp(store: Store, push: Push, cfg: Config) {
     const fresh = await cr.order(o.taskId, o.id).catch(() => null)
     if (fresh) remember(s, { ...fresh, paid: fresh.paid ?? o.paid })
     if (bad) return go(c, url, bad)
+    if (a === 'deliver' && fresh && !['DELIVERED', 'FINISHED', 'RETURNING', 'RETURN_GOODS'].includes(fresh.state))
+      store.log(s.id, 'order ' + o.id, 'delivery-unconfirmed', 'ok')
     if (!fresh || fresh.state !== m.TARGET[a] && !(a === 'deliver' && ['FINISHED', 'RETURNING', 'RETURN_GOODS'].includes(fresh.state))) {
       return go(c, url, { bad: true, text: 'Лента не подтвердила изменение. Проверьте статус перед повтором' })
     }
     if (a === 'take' || a === 'extracted') return go(c, '/tasks/' + enc(o.taskId), { text: DONE[a] })
     if (a === 'deliver') {
+      totals.record({ ...fresh, weight: fresh.weight || o.weight, hasReturns: fresh.hasReturns || o.items.some(i => i.returned > 0) })
+      if (fresh.state === 'RETURNING' || fresh.state === 'RETURN_GOODS') store.log(s.id, 'order ' + o.id, 'delivery-return', 'ok')
       const next = m.nextStop(l.task?.orders || [], o.id)
       const partial = fresh.state === 'RETURNING'
       return go(c, next ? orderUrl(o.taskId, next.id) : partial ? url : '/tasks',
@@ -438,6 +478,13 @@ export function createApp(store: Store, push: Push, cfg: Config) {
       cellsFor(cr, orders),
       Promise.all(orders.map(o => cr.packages(o.id).catch(e => { if (e instanceof RpcError && e.kind === 'rpc') return 0; throw e }))),
     ])
+    // В кратком списке сборщика может не быть. Берём контакт из уже запущенной предзагрузки.
+    await Promise.all(task.orders.map(async o => {
+      if (o.picker.phone) return
+      const entry = cards.get(task.id, o.id)
+      const full = await entry?.pending?.catch(() => undefined) || entry?.order
+      if (full?.id === o.id) o.picker = full.picker
+    }))
     const groups = orders.map((o, i) => ({ o, cells: cells?.get(o.id) || [], packages: packages[i]! }))
     return html(c, <v.PickupPage ctx={ctx(c.var.s, '/tasks')} task={task} groups={groups} tasks={cr.tasks} manual={!cells} />)
   }
@@ -549,14 +596,14 @@ export function createApp(store: Store, push: Push, cfg: Config) {
   })
 
   // ---- Статистика и профиль ----
-  const day = (ms: number) => new Date(ms).toLocaleDateString('sv-SE', { timeZone: 'Europe/Moscow' })
   app.get('/statistics', c => c.redirect('/shift/past' + new URL(c.req.url).search, 303))
   app.get('/shift/past', async c => {
     const ok = (d?: string) => d && /^\d{4}-\d\d-\d\d$/.test(d) ? d : ''
     const end = ok(c.req.query('end')) || day(Date.now()), start = ok(c.req.query('start')) || day(Date.now() - 6 * 864e5)
     const cr = await courier(c.var.s), id = c.req.query('shift')
     const [shifts, sections] = await Promise.all([start <= end ? cr.shifts(start, end) : [], id ? cr.statistics(id).catch(e => { if (e instanceof RpcError && e.kind === 'rpc') return e.message; throw e }) : null])
-    return html(c, <v.StatisticsPage ctx={ctx(c.var.s, '/shift')} deliveries={store.deliveries(c.var.s.id, start, end)} start={start} end={end} shifts={shifts} selected={id || ''} sections={typeof sections === 'string' ? null : sections} error={typeof sections === 'string' ? sections : ''} />)
+    const active = currentWindow(shifts, Date.now())
+    return html(c, <v.StatisticsPage ctx={ctx(c.var.s, '/shift')} deliveries={store.deliveries(c.var.s.id, start, end, active ? timestamp(active.open) : undefined)} start={start} end={end} shifts={shifts.filter(w => w !== active)} selected={id || ''} sections={typeof sections === 'string' ? null : sections} error={typeof sections === 'string' ? sections : ''} />)
   })
   app.get('/profile', c => html(c, <v.ProfilePage ctx={ctx(c.var.s, '/profile')} pushKey={push.key} />))
   // ---- Уведомления и координаты ----

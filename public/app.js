@@ -268,6 +268,16 @@ async function refreshCard(banner) {
 function ready() {
   const app = $('#app'), banner = $('[data-card-refresh]')
   if (app) setupTrip(app)
+  const badge = $('[data-estimate]', app)
+  if (badge && !badge.dataset.loaded) {
+    badge.dataset.loaded = '1'
+    fetch('/shift/estimate', { cache: 'no-store' }).then(r => r.json()).then(({ amount }) => {
+      if (!amount || !badge.isConnected) return
+      badge.textContent = '≈ ' + amount
+      badge.setAttribute('aria-label', 'За смену примерно ' + amount)
+      badge.hidden = false
+    }).catch(() => {})
+  }
   if (location.hash.startsWith('#cell-')) {
     document.getElementById(location.hash.slice(1))?.scrollIntoView({ block: 'center' })
     history.replaceState(history.state, '', location.pathname + location.search)

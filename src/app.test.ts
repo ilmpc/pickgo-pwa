@@ -615,6 +615,7 @@ describe('обновление и раздел смены', () => {
   test('журнал показывает только успешные вручения за период и короткие номера', async () => {
     const r = await onShift('orders')
     r.store.log('me', 'order 12345670045', 'deliver', 'ok')
+    r.store.db.run("UPDATE journal SET at=at-86400000 WHERE action='deliver'")
     r.store.log('me', 'order 12345670046', 'deliver', 'network')
     r.store.log('me', 'order 12345670047', 'arrive', 'ok')
     const page = await r.get('/shift/past')
@@ -864,3 +865,55 @@ for (const branch of ['tasks', 'orders'] as const) describe('экран рейс
     expect(await r.act('/tasks/501/depart', { manifest: '[]' })).toContain('Состав рейса изменился')
   })
 })
+
+for (const branch of ['tasks','orders'] as const) test('текущее и настройка аренды без записи в Ленту · ' + branch, async () => {
+  const r = await onShift(branch)
+  r.demo(d => { d.tasks[0]!.orders[0]!.state = 'DELIVERED' })
+  const page = await r.get('/shift')
+  expect(page).toContain('<strong>1</strong>Вручено')
+  expect(page).not.toContain('1842')
+  expect(page).not.toContain('НДС')
+  expect(page).toContain('≈ -601 ₽')
+  const from = page.match(/name="from" value="(\d+)"/)![1]!
+  expect(await r.act('/shift/rental', { from, key: 'none' })).toContain('≈ 240 ₽')
+  expect(await r.get('/shift/estimate')).toContain('240 ₽')
+  expect(await r.act('/shift/rental', { from, key:'6/50', mileage:'-1' })).toContain('Проверьте смену')
+  expect(await r.act('/shift/rental', { from, key:'8/50', mileage:'51,5' })).toContain('1 557,05 ₽')
+  expect(await r.get('/shift/past')).not.toContain('shift=9003')
+})
+
+for (const branch of ['tasks','orders'] as const) {
+  for (const state of ['ACCEPTED','PICKING','READY','LOADING','EXTRACTING_STARTED','EXTRACTING_FINISHED','DELIVERING','WAITING_CLIENT','RETURNING','RETURNED'] as const) {
+    test(branch + ' основной звонок · ' + state, async () => {
+      const r = await onShift(branch)
+      r.demo(d => { d.tasks[0]!.orders[0]!.state = state })
+      const html = await r.fresh(A)
+      const main = html.match(/data-primary-call[^>]*>(.*?)<\/div>/s)![1]!
+      const extra = html.match(/<details class="card">(.*?)<\/details>/s)![1]!
+      const client = state === 'DELIVERING' || state === 'WAITING_CLIENT'
+      expect(main).toContain(client ? 'Позвонить клиенту · № 1842' : 'Позвонить сборщику · № 1842')
+      expect(main).toContain(client ? 'tel:+70000000001' : 'tel:+70000000002')
+      expect(main).not.toContain(client ? 'tel:+70000000002' : 'tel:+70000000001')
+      expect(extra).toContain(client ? 'Сборщик' : 'Клиент')
+      expect(extra).toContain(client ? 'tel:+70000000002' : 'tel:+70000000001')
+    })
+  }
+  test(branch + ' телефоны сборщиков при погрузке, без подстановки клиента', async () => {
+    const d = demoState(branch)
+    await startShift(demoCall(d), { end: '23:59' })
+    const r = rig({ write: true, fetch: async (method, p) => {
+      if (method === 'authTokenGet') return { token:'T' }
+      const result = await demoCall(d)(method,p)
+      for (const t of result.tasks || []) for (const o of t.orders) delete o.pickerStaffInfo
+      for (const o of result.task?.orders || (result.order ? [result.order] : [])) {
+        if (o.hubOrderId === '1842') delete o.pickerStaffInfo
+      }
+      return result
+    } })
+    const page = await r.get('/tasks/501')
+    expect(page).toContain('Нет номера сборщика')
+    expect(page).toContain('Позвонить сборщику · № 1843')
+    expect(page).not.toContain('tel:+70000000001')
+    expect((await r.fresh(A)).split('<details')[0]).toContain('Нет номера сборщика')
+  })
+}

@@ -1,3 +1,4 @@
+import { rates, rentals, type Totals } from './earnings'
 import { VERSION } from './static'
 import type { Child } from 'hono/jsx'
 import type { Shift } from './courier'
@@ -34,6 +35,7 @@ function Page(p: { ctx: Ctx, title: string, back?: string, live?: boolean, nav?:
     <div id="app" data-trip={p.trip ? "1" : undefined} data-live={p.live ? '1' : undefined} data-session={p.nav === false ? undefined : '1'}>
       <header>
         {p.back ? <a class="back" href={p.back}>← Назад</a> : <span class="brand"><img src="/icon.png" width="30" height="30" alt="" />Pick&Go</span>}
+        {p.ctx.path === '/tasks' && p.ctx.write && <a class="estimate" data-estimate hidden href="/shift"></a>}
         {!p.ctx.write && p.nav !== false ? <span class="tag">Только чтение</span> : null}
       </header>
       <main>
@@ -70,13 +72,22 @@ const Post = (p: { action: string, text: string, label?: string, hidden?: Record
   </form>
 const Check = (p: { name: string, children?: Child }) => <label class="check"><input type="checkbox" name={p.name} value="1" required /><span>{p.children}</span></label>
 
-const Call = (p: { label: string, person: m.Person }) => !p.person.phone
-  ? <small>Телефон скрыт. Звоните через штатное приложение</small>
-  : <a class="phone" aria-label={'Позвонить ' + p.label} href={'tel:' + p.person.phone}>
+function Call(p: { number: string, person: m.Person, picker?: boolean }) {
+  const number = m.shortNumber(p.number)
+  const label = (p.picker ? 'Позвонить сборщику' : 'Позвонить клиенту') + ' · № ' + number
+  return !p.person.phone
+  ? <small>{p.picker ? 'Нет номера сборщика' : 'Нет номера клиента'} · № {number}</small>
+  : <a class="phone" aria-label={label} href={'tel:' + p.person.phone}>
     <svg aria-hidden="true" width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
       <path d="M5 3h3l2 5-2.5 2a15 15 0 0 0 6.5 6.5l2-2.5 5 2v3a2 2 0 0 1-2.2 2A18 18 0 0 1 3 5.2 2 2 0 0 1 5 3Z" />
     </svg>
+    {label}
   </a>
+}
+
+function OrderCall({ o, picker }: { o: m.Order, picker: boolean }) {
+  return <Call number={o.number} person={picker ? o.picker : o.client} picker={picker} />
+}
 
 /** Маршрут от текущего места. Координаты точнее, без них Яндекс ищет по адресу. */
 export function mapUrl({ lat, lon, address }: m.Place) {
@@ -121,11 +132,51 @@ function ShiftTabs({ past = false }: { past?: boolean }) {
   </div>
 }
 
-export function ShiftPage(p: { ctx: Ctx, shift: Shift | null }) {
+export const rub = (n: number) => n.toLocaleString('ru-RU', { maximumFractionDigits: 2 }) + ' ₽'
+
+function Earnings({ data: d, left }: { data: Totals, left: number | null }) {
+  const pkg = rentals.find(x => x.key === d.rental.key)!
+  return <>
+    <section class="card shift-counts" aria-label="За смену">
+      <div><strong>{d.count}</strong>Вручено</div>
+      {left !== null && <div><strong>{left}</strong>Осталось</div>}
+      {d.trips !== null && <div><strong>{d.trips}</strong>Рейсов</div>}
+      <small>{d.stats.delivered === null ? 'По журналу Pick&Go. Счёт может быть неполным.' :
+        d.count > d.stats.delivered ? `По карточкам Ленты. В сводке пока ${d.stats.delivered}.` : 'По сводке Ленты'}</small>
+    </section>
+    <section class="card earnings">
+      <div class="person"><h2>За смену</h2><strong>≈ {rub(d.total)}</strong></div>
+      <p>{d.needed ? `До плюса ещё ${plural(d.needed, 'заказ', 'заказа', 'заказов')} по базовой ставке` : 'В плюсе'}</p>
+      <dl>
+        <dt>{d.count} × {rub(rates.order)}</dt><dd>{rub(d.orders)}</dd>
+        <dt>За вес</dt><dd>+{rub(d.weight)}</dd>
+        <dt>Пробег Ленты</dt><dd>{d.stats.km === null ? '—' : d.stats.km.toLocaleString('ru-RU') + ' км'}</dd>
+        <dt>Доплата за км</dt><dd>{rub(d.distancePay)}</dd>
+        <dt>Аренда</dt><dd>{rub(-d.rent)}</dd>
+        <dt>Компенсация</dt><dd>+{rub(d.refund)}</dd>
+      </dl>
+      <small>Нет километража по заказам. Свыше {rates.freeKm} км — {rates.km} ₽/км.</small>
+      {d.incomplete && <small>Вес известен не для всех заказов. В группе 40+ доплата за вес свыше 75 кг учтена только по известным карточкам.</small>}
+      {pkg.cost > 0 && d.rental.mileage === null && <small>Перепробег аренды не учтён. Укажите пробег машины в настройках.</small>}
+      <details><summary class="link">{pkg.name} · изменить</summary>
+        <form class="stack" method="post" action="/shift/rental">
+          <input type="hidden" name="from" value={d.from} />
+          <label>Пакет на эту смену<select name="key">{rentals.map(x => <option value={x.key} selected={x.key === d.rental.key}>{x.name}{x.cost ? ' · ' + rub(x.cost) : ''}</option>)}</select></label>
+          <label>Пробег машины за смену, км<input name="mileage" inputmode="decimal" placeholder="Не указан" value={d.rental.mileage ?? ''} /></label>
+          <small>Сверх пакета — {rub(rates.excess)}/км</small>
+          <button>Сохранить на смену</button>
+        </form>
+      </details>
+    </section>
+  </>
+}
+
+export function ShiftPage(p: { ctx: Ctx, shift: Shift | null, totals?: Totals | null, left?: number | null }) {
   const s = p.shift
   if (!s) return <Page ctx={p.ctx} title="Смена"><h1>Смена</h1><ShiftTabs /><p>Чтение профиля смены идёт через метод записи, поэтому в режиме чтения оно выключено. Начните смену в штатном приложении, заказы появятся здесь.</p><a class="button" href="/tasks">К заказам</a></Page>
   if (s.active) return <Page ctx={p.ctx} title="Смена">
     <h1>Смена идёт</h1><ShiftTabs />
+    {p.totals ? <Earnings data={p.totals} left={p.left ?? null} /> : <p class="flash">Не удалось определить начало смены. Потяните вниз для сверки.</p>}
     <dl class="card"><dt>Магазин</dt><dd>{s.hub}</dd><dt>Время</dt><dd>{s.start}–{s.end || 'не указано'}</dd><dt>Транспорт</dt><dd>{s.isCar ? 'Машина' : 'Не машина'}{s.number ? ', ' + s.number : ''}</dd></dl>
     <p>Смена закончится сама в указанное время. Начатые доставки останутся в списке.</p>
     <a class="button" href="/tasks">К заказам</a>
@@ -263,6 +314,8 @@ export function TripPage(p: Trip) {
 
 function TripCard(p: Trip & { o: m.Order }) {
   const { o } = p, url = orderUrl(o), action = step(p, o), count = p.counts?.get(o.id)
+  const picker = !['DELIVERING', 'WAITING_CLIENT', 'DELIVERED', 'FINISHED'].includes(o.state)
+  const main = picker ? o.picker : o.client, other = picker ? o.client : o.picker
   const summary = [count && plural(count, 'пакет', 'пакета', 'пакетов'), o.items.some(i => i.frozen) && 'Есть заморозка', o.amount && 'Сумма ' + o.amount, o.payment, o.weight].filter(Boolean).join(' · ')
   const far = o.state === 'DELIVERING' ? { lat: o.lat, lon: o.lon, who: 'клиента' } : m.pickingUp(o, p.tasks) || o.state === 'READY' ? { lat: o.hub?.lat, lon: o.hub?.lon, who: 'магазина' } : null
   return <>
@@ -275,7 +328,9 @@ function TripCard(p: Trip & { o: m.Order }) {
     {o.comment && <section class="card wish"><h2>Комментарий</h2><p class="note">{o.comment}</p></section>}
     <Wishes o={o} />
     {o.b2b && <section class="card wish"><h2>B2B-доставка</h2><p>{o.company}</p><p>Отдайте клиенту 2 экземпляра документов. Заберите один, с подписями и печатями на каждой странице</p></section>}
-    <div class="card person"><strong>{o.client.name || 'Клиент'}</strong><Call label={'клиенту · № ' + numberFor(p.orders, o)} person={o.client} /></div>
+    {!p.preview && <div class="card person" data-primary-call>
+      {main.name && <strong>{main.name}</strong>}<OrderCall o={o} picker={picker} />
+    </div>}
     {summary && <p class="card">{summary}</p>}
     {action && <form id={formId(o)} data-step method="post" action={url + '/' + action} hx-boost="false">
       <input type="hidden" name="state" value={o.state} />
@@ -286,7 +341,7 @@ function TripCard(p: Trip & { o: m.Order }) {
     <details class="card"><summary>Детали заказа</summary>
       <small>Для поддержки — № {o.number}</small>
       <p>{[o.departBy && 'Выехать до ' + o.departBy, o.arriveBy && 'Приехать до ' + o.arriveBy, o.deliverBy && 'Отдать до ' + o.deliverBy].filter(Boolean).join(' · ')}</p>
-      {(o.picker.name || o.picker.phone) && <div class="person"><p>Сборщик<br /><strong>{o.picker.name}</strong></p><Call label={'сборщику · № ' + numberFor(p.orders, o)} person={o.picker} /></div>}
+      {!p.preview && <div class="person"><p>{picker ? 'Клиент' : 'Сборщик'}<br /><strong>{other.name}</strong></p><OrderCall o={o} picker={!picker} /></div>}
     </details>
   </>
 }
@@ -305,7 +360,10 @@ export function PickupPage(p: { ctx: Ctx, task: m.Task, groups: PickupGroup[], t
     <h1>Изъятие из ячеек</h1>
     <p>{taskTitle(task)} · {task.clientInterval}</p>
     {task.orders.filter(o => o.state === 'RETURNING').map(o => <a class="link" href={orderUrl(o)}>В магазин · № {m.shortNumber(o.number)}</a>)}
-    <article class="card">{task.orders.map(o => <Stop o={o} ctx={p.ctx} />)}</article>
+    <article class="card pickup-stops">{task.orders.map(o => <div>
+      <Stop o={o} ctx={p.ctx} />
+      <OrderCall o={o} picker />
+    </div>)}</article>
     {p.tasks && task.orders.filter(o => m.allowed(o, true).includes('take')).map(o =>
       <Post action={orderUrl(o) + '/take'} text={'Забрать заказ № ' + m.shortNumber(o.number)} hidden={{ state: o.state }} />)}
     {scan && <section class="card stack"><h2>Код пакета</h2>
@@ -390,7 +448,7 @@ export function ReworkPage(p: { ctx: Ctx, r: m.Rework }) {
   return <Page ctx={p.ctx} title={back ? 'Возврат' : 'Довоз'} back="/tasks" live>
     <h1>{back ? 'Забрать возврат' : 'Довоз'} № {m.shortNumber(r.id)}</h1><p><b class="state ok">{reworkState(r.state)}</b> <small>по заказу № {m.shortNumber(r.orderId)}</small></p>
     {r.comment && <p class="flash">{r.comment}</p>}
-    <section class="card"><h2>{back ? 'Откуда забрать товары' : 'Адрес доставки'}</h2><Address place={r.client} /><div class="person"><p>Клиент<br /><strong>{r.client.name}</strong></p><Call label="клиенту" person={r.client} /></div></section>
+    <section class="card"><h2>{back ? 'Откуда забрать товары' : 'Адрес доставки'}</h2><Address place={r.client} /><div class="person"><p>Клиент<br /><strong>{r.client.name}</strong></p><Call number={r.orderId} person={r.client} /></div></section>
     {back && <section class="card"><h2>Куда вернуть товары</h2><p>{r.hub.name}</p><Address place={r.hub} /></section>}
     {r.items.some(i => i.frozen) && <p class="flash">Есть заморозка</p>}
     <footer>{next ? <Confirm id="next" open={text} title={text + '?'} text={next === 'WAITING_CLIENT' ? 'Клиент получит уведомление, что вы рядом' : 'Статус сразу изменится в Ленте'} yes="Да" action={url} hidden={{ state: r.state }} /> : <a class="button" href="/tasks">К заказам</a>}</footer>

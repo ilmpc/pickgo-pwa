@@ -186,8 +186,16 @@ export function demoCall(d: Demo, now = Date.now()): Call {
       for (const n of [p.direction, p.speed]) if (!Number.isInteger(n) || n < -2147483648 || n > 2147483647) throw no('expected int32')
       return {}
     },
-    getWorkshiftList: p => ({ workshifts: [{ shiftId: 9002, windowOpen: p.end + ' 10:00:00', windowClose: p.end + ' 16:00:00' }, { shiftId: 9001, windowOpen: p.start + ' 12:00:00', windowClose: p.start + ' 18:00:00' }] }),
-    getWorkshiftStatistics: p => { if (!Array.isArray(p.shift_id)) throw no('error proxy: proto: syntax error'); return { sections: [{ section: 'Доставка', fields: [{ name: 'Вручено заказов', value: '14', description: '' }, { name: 'Вовремя', value: '93 %', description: 'Учебное значение' }] }, { section: 'Возвраты', fields: [{ name: 'Оформлено', value: '1', description: '' }] }] } },
+    getWorkshiftList: p => ({ workshifts: [
+      ...(d.until > now && p.start <= new Date(d.started + 3 * HOUR).toISOString().slice(0, 10) && p.end >= new Date(d.started + 3 * HOUR).toISOString().slice(0, 10)
+        ? [{ shiftId: 9003, windowOpen: new Date(d.started).toISOString(), windowClose: new Date(d.until).toISOString() }] : []),
+      { shiftId: 9002, windowOpen: p.end + ' 10:00:00', windowClose: p.end + ' 16:00:00' }, { shiftId: 9001, windowOpen: p.start + ' 12:00:00', windowClose: p.start + ' 18:00:00' }] }),
+    getWorkshiftStatistics: p => { if (!Array.isArray(p.shift_id)) throw no('error proxy: proto: syntax error')
+      if (p.shift_id[0] === 9003) {
+        const done = d.tasks.filter(t => !t.rework).flatMap(t => t.orders).filter(o => ['DELIVERED', 'FINISHED'].includes(o.state) && o.items.every(i => i.left === i.count))
+        return { sections: [{ section: 'Основное', fields: [{ name: 'Пробег', value: '12.30 км' }, { name: 'Доставлено заказов', value: done.length + ' шт' }, { name: 'Заказов 20-40 кг', value: '0 шт' }, { name: 'Заказов 40+ кг', value: '0 шт' }] }] }
+      }
+      return { sections: [{ section: 'Доставка', fields: [{ name: 'Вручено заказов', value: '14', description: '' }, { name: 'Вовремя', value: '93 %', description: 'Учебное значение' }] }, { section: 'Возвраты', fields: [{ name: 'Оформлено', value: '1', description: '' }] }] } },
   }
   return async (method, params: any = {}) => {
     const f = methods[method]

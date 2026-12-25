@@ -12,7 +12,7 @@ export type Order = {
   address: string, lat: number | null, lon: number | null, comment: string
   client: Person, picker: Person, from: string, to: string
   loadBy: string, departBy: string, arriveBy: string, deliverBy: string
-  weight: string, quiet: boolean, atDoor: boolean, items: Item[], hub: Hub | null
+  trip: string, deliveredAt: string, hasReturns: boolean, weight: string, quiet: boolean, atDoor: boolean, items: Item[], hub: Hub | null
 }
 export type Hub = { name: string, address: string, lat: number | null, lon: number | null, confirmDistance: number | null }
 export type ReworkKind = 'redelivery' | 'return'
@@ -99,6 +99,7 @@ export function order(full: any, compact: any, taskId: string): Order {
     client: person(obj(full.customerInfo ?? compact.customerInfo)), picker: person(obj(full.pickerStaffInfo)),
     from: clock(time.deliveryFrom), to: clock(time.deliveryTo), loadBy: clock(time.beginLoadingTimePlan),
     departBy: clock(time.beginDeliveringTimePlan), arriveBy: clock(time.arrivalTimePlan), deliverBy: clock(time.deliveredTimePlan),
+    trip: str(info.tripNumber || taskId), deliveredAt: str(time.deliveredTime), hasReturns: full.hasReturns === true,
     weight: str(full.totalWeight), quiet: !!info.dontRingDoorbell, atDoor: !!info.leaveAtTheDoor,
     items: items.map(i => item(obj(i), new Set(skus.filter((s, k) => skus.indexOf(s) !== k)))),
     hub: hub(full.hubInfo ?? compact.hubInfo),
