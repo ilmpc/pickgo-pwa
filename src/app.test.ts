@@ -413,3 +413,39 @@ test('tracking rounds heading and speed while keeping fractional coordinates', a
   }, false)
   await cr.position({ ...point, direction: 332.9296875, speed: 1.8 })
 })
+
+test('короткий номер в интерфейсе и push, полный в ссылке и для поддержки', async () => {
+  expect(m.shortNumber('123')).toBe('123')
+  expect(m.shortNumber('1-2345-670012')).toBe('0012')
+  const r = await onShift('orders'), number = '123456780012', url = '/tasks/501/orders/' + number
+  r.demo(d => {
+    d.tasks[0]!.orders[0]!.id = Number(number)
+    d.tasks[0]!.title = 'Заказ № ' + number
+  })
+  const visible = (s: string) => s.replace(/<[^>]*>/g, '')
+  for (const path of ['/tasks', '/tasks/501', url + '/pickup']) {
+    const page = await r.get(path)
+    expect(visible(page)).toContain('№ 0012')
+    expect(visible(page)).not.toContain(number)
+    expect(page).toContain(url)
+  }
+  const card = await r.get(url)
+  expect(card).toContain('<h1>№ 0012</h1>')
+  expect(card).toContain('<small>Для поддержки — № ' + number + '</small>')
+  expect(visible(card).split(number)).toHaveLength(2)
+  expect(card).not.toContain('Молоко')
+  expect(card).toContain('Оплачен онлайн')
+  expect(card).toContain('заморозка')
+  r.demo(d => { d.tasks[0]!.orders[0]!.state = 'WAITING_CLIENT' })
+  expect(await r.get(url + '/return')).toContain('Молоко')
+  const handover = visible(await r.get(url + '/handover'))
+  expect(handover).toContain('№ 0012')
+  expect(handover).not.toContain(number)
+  expect(handover).not.toContain('Молоко')
+  const snap = { [number]: { number, url, state: 'READY' as const, held: false } }
+  expect(diff({}, snap)[0]!.url).toBe(url)
+  for (const n of [...diff({}, snap), ...diff(snap, {})]) {
+    expect(n.body).toContain('№ 0012')
+    expect(n.body).not.toContain(number)
+  }
+})

@@ -243,7 +243,7 @@ export function createApp(store: Store, push: Push, cfg: Config) {
     const active = t.orders.filter(o => !m.CLOSED.includes(o.state)), going = active.filter(o => m.allowed(o, cr.tasks).includes('depart'))
     const cells = await cellsFor(cr, going), wait = active.filter(o => !going.includes(o) && !['DELIVERING', 'WAITING_CLIENT'].includes(o.state) || left(cells, o.id))
     if (!going.length) return go(c, url, { text: 'Все погруженные заказы уже в пути' })
-    if (wait.length) return go(c, url, { bad: true, text: 'Ещё не погружены: № ' + wait.map(o => o.number).join(', № ') })
+    if (wait.length) return go(c, url, { bad: true, text: 'Ещё не погружены: № ' + wait.map(o => m.shortNumber(o.number)).join(', № ') })
     const { docs, bags } = await c.req.parseBody()
     if (!cells && !bags) return go(c, url, { bad: true, text: 'Ячейки не загрузились. Подтвердите, что все пакеты у вас' })
     if (going.some(o => o.b2b) && !docs) return go(c, url, { bad: true, text: 'Подтвердите, что взяли документы для B2B' })
@@ -253,7 +253,7 @@ export function createApp(store: Store, push: Push, cfg: Config) {
     fresh.orders.forEach(o => remember(s, o))
     // Часть заказов могла не уехать, даже если вызов прошёл без ошибки.
     failed = [...new Set([...failed, ...fresh.orders.filter(o => going.some(g => g.id === o.id) && m.allowed(o, cr.tasks).includes('depart')).map(o => o.number)])]
-    return go(c, url, bad || (failed.length ? { bad: true, text: `Не удалось начать доставку: № ${failed.join(', № ')}. Нажмите «Выехать» ещё раз` } : { text: 'Вы начали доставку' }))
+    return go(c, url, bad || (failed.length ? { bad: true, text: `Не удалось начать доставку: № ${failed.map(m.shortNumber).join(', № ')}. Нажмите «Выехать» ещё раз` } : { text: 'Вы начали доставку' }))
   })
 
   type Loaded = { cr: Courier, o: m.Order, task: m.Task | null, url: string, gone: boolean }
@@ -296,7 +296,7 @@ export function createApp(store: Store, push: Push, cfg: Config) {
     if (a === 'deliver') {
       if (fresh && !m.CLOSED.includes(fresh.state)) return go(c, url, fresh.state === 'WAITING_CLIENT' ? { bad: true, text: 'Лента пока не подтвердила вручение' } : { text: 'Вручение подтверждено. Верните остальное сборщику' })
       const more = l.task?.orders.some(x => x.id !== o.id && !m.CLOSED.includes(x.state))
-      return go(c, more ? '/tasks/' + enc(o.taskId) : '/tasks?tab=way', { text: `Заказ № ${o.number} вручён` })
+      return go(c, more ? '/tasks/' + enc(o.taskId) : '/tasks?tab=way', { text: `Заказ № ${m.shortNumber(o.number)} вручён` })
     }
     return go(c, url, { text: DONE[a] })
   }

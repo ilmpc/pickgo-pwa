@@ -1,5 +1,5 @@
 import type { Lists, Order, State, Task } from './model'
-import { CLOSED, isWaiting, stop } from './model'
+import { CLOSED, isWaiting, shortNumber, stop } from './model'
 
 export type Notice = { title: string, body: string, url: string, tag: string }
 /** Последнее известное состояние заданий для сравнения. Ключ заказа — «рейс/заказ». */
@@ -23,7 +23,7 @@ export function diff(a: Snapshot | null, b: Snapshot): Notice[] {
   const out: Notice[] = []
   const add = (key: string, title: string, body: string, url: string) => out.push({ title, body, url, tag: key })
   for (const [k, n] of Object.entries(b)) {
-    const was = a[k], no = '№ ' + n.number
+    const was = a[k], no = '№ ' + shortNumber(n.number)
     if (!was) {
       if (CLOSED.includes(n.state)) continue
       if (k.startsWith('redelivery/')) add(k, 'Новое поручение', `Довоз ${no}`, n.url)
@@ -36,8 +36,8 @@ export function diff(a: Snapshot | null, b: Snapshot): Notice[] {
     else if ((n.state === 'FINISHED' || n.state === 'RETURN_GOODS') && (was.state === 'RETURNED' || was.state === 'RETURNING')) add(k, 'Возврат принят', `Заказ ${no}`, n.url)
   }
   for (const [k, was] of Object.entries(a)) if (!b[k]) {
-    if (was.state === 'RETURNED' || was.state === 'RETURNING') add(k, 'Заказ с возвратом пропал из списка', `№ ${was.number}. Уточните у сборщика, принят ли возврат`, '/tasks')
-    else if (!CLOSED.includes(was.state)) add(k, 'Заказ снят с вас', `№ ${was.number} больше нет в списке`, '/tasks')
+    if (was.state === 'RETURNED' || was.state === 'RETURNING') add(k, 'Заказ с возвратом пропал из списка', `№ ${shortNumber(was.number)}. Уточните у сборщика, принят ли возврат`, '/tasks')
+    else if (!CLOSED.includes(was.state)) add(k, 'Заказ снят с вас', `№ ${shortNumber(was.number)} больше нет в списке`, '/tasks')
   }
   return out
 }

@@ -8,7 +8,7 @@ export type Person = { name: string, phone: string }
 export type Item = { sku: string, name: string, unit: 'шт' | 'гр', total: number, returned: number, price: string, frozen: boolean, sampleId: number | null, editable: boolean }
 export type Order = {
   id: string, taskId: string, number: string, state: State
-  paid: boolean | null, needToPay: boolean | null, payment: string, b2b: boolean, company: string
+  paid: boolean | null, needToPay: boolean | null, payment: string, amount: string, b2b: boolean, company: string
   address: string, lat: number | null, lon: number | null, comment: string
   client: Person, picker: Person, from: string, to: string
   loadBy: string, departBy: string, arriveBy: string, deliverBy: string
@@ -28,6 +28,11 @@ export type Cell = { type: string, rack: number, number: number, codes: string[]
 const str = (v: any) => v == null ? '' : String(v)
 export const obj = (v: any): any => v && typeof v === 'object' ? v : {}
 export const arr = (v: any): any[] => Array.isArray(v) ? v : []
+export function shortNumber(number: string): string {
+  const digits = number.replace(/\D/g, '')
+  return digits.length >= 4 ? digits.slice(-4) : number
+}
+
 export function id(v: any): string {
   // Длинный номер, потерявший точность, опаснее отказа.
   if (typeof v === 'number' && !Number.isSafeInteger(v)) throw new RpcError('bad', 'Номер в ответе Ленты не помещается в безопасный диапазон')
@@ -88,7 +93,7 @@ export function order(full: any, compact: any, taskId: string): Order {
   return {
     id: oid, taskId, number: str(full.hubOrderId || compact.title || full.title || oid).replace(/^.*№\s*/, ''),
     state: state(full.state ?? compact.state ?? obj(full.statusInfo).alias),
-    paid: bool(compact.isPaid), needToPay: bool(pay.needToPay), payment: str(pay.paymentTitle),
+    paid: bool(compact.isPaid), needToPay: bool(pay.needToPay), payment: str(pay.paymentTitle), amount: str(full.totalPriceFact ?? full.totalPrice),
     b2b: !!(full.isB2b ?? compact.isB2b ?? pro.companyName), company: str(pro.companyName),
     address: str(full.deliveryAddress), lat: at.lat, lon: at.lon, comment: comments(full, compact),
     client: person(obj(full.customerInfo ?? compact.customerInfo)), picker: person(obj(full.pickerStaffInfo)),
