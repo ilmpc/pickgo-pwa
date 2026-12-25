@@ -363,7 +363,7 @@ export function createApp(store: Store, push: Push, cfg: Config) {
 
   app.post(O + '/:action', async c => {
     const a = c.req.param('action')
-    if (!['take', 'extracted', 'depart', 'arrive', 'handback'].includes(a)) return c.notFound()
+    if (!a || !['take', 'extracted', 'depart', 'arrive', 'handback'].includes(a)) return c.notFound()
     return transition(c, a as m.Action, await load(c), await c.req.parseBody())
   })
 

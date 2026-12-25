@@ -1,6 +1,13 @@
 import { RpcError, type Call } from './rpc'
 import * as m from './model'
 
+// В orderGet внутренний id отличается от номера, по которому открыли заказ.
+function legacyOrder(o: any) {
+  const id = m.id(o?.hubOrderId || o?.id)
+  if (!id || id === '0') throw new RpcError('bad', 'Лента прислала заказ без номера')
+  return { ...o, id }
+}
+
 /** Операции курьера поверх обеих веток API. */
 export class Courier {
   constructor(private call: Call, public tasks: boolean) {}
@@ -17,7 +24,9 @@ export class Courier {
       : this.call('orderDeliveryTaskList', { filter: b, showRedelivery: true })
     const [ready, way] = await Promise.all([get('READY_FOR_DELIVERING', 'readyForDelivery'), get('DELIVERING', 'delivering')])
     if (!Array.isArray(ready.tasks) || !Array.isArray(way.tasks)) throw new RpcError('bad', 'Лента прислала неполный список заказов')
-    return { ready: ready.tasks.map(m.task), way: way.tasks.map(m.task), hub: m.hub(ready.nextHubInfo) || m.hub(way.nextHubInfo) }
+    // В orderDeliveryTaskList id бывает 0 сразу у нескольких заказов.
+    const parse = (t: any) => this.tasks ? m.task(t) : m.task({ ...t, orders: m.arr(t.orders).map(legacyOrder) })
+    return { ready: ready.tasks.map(parse), way: way.tasks.map(parse), hub: m.hub(ready.nextHubInfo) || m.hub(way.nextHubInfo) }
   }
 
   async task(id: string): Promise<m.Task> {
@@ -31,7 +40,10 @@ export class Courier {
 
   async order(taskId: string, id: string): Promise<m.Order> {
     if (this.tasks) return this.pick(await this.call('getCourierTaskOrder', { taskId, orderId: id }), taskId, id)
-    return m.order((await this.call('orderGet', { orderId: id })).order, null, taskId)
+    if (!id || id === '0') throw new RpcError('bad', 'Обновите список заказов и откройте заказ снова')
+    const result = legacyOrder((await this.call('orderGet', { orderId: id })).order)
+    if (m.id(result.id) !== id) throw new RpcError('bad', 'Лента вернула другой заказ')
+    return m.order(result, null, taskId)
   }
 
   private pick(result: any, taskId: string, id: string) {
@@ -116,7 +128,7 @@ export class Courier {
   }
 
   async position(p: { lat: number, lon: number, speed: number, direction: number }): Promise<void> {
-    await this.call('courierTrackingUpdate', { point: { lat: p.lat, lon: p.lon }, speed: p.speed, direction: p.direction })
+    await this.call('courierTrackingUpdate', { point: { lat: p.lat, lon: p.lon }, speed: Math.round(p.speed), direction: Math.round(p.direction) % 360 })
   }
   async shifts(start: string, end: string) {
     return m.arr((await this.call('getWorkshiftList', { start, end })).workshifts)

@@ -391,3 +391,25 @@ describe('уведомления', () => {
     expect(d.headers.Authorization).toStartWith('vapid t=')
   })
 })
+
+test('orderGet uses distinct hubOrderId strings even when all list ids are zero', async () => {
+  const d = demoState('orders'), call = demoCall(d)
+  await startShift(call, { end: '23:59' })
+  const cr = new Courier(call, false)
+  const task = (await cr.lists()).ready[0]!
+  expect(task.orders.length).toBeGreaterThan(1)
+  expect(task.orders.map(o => o.id)).toEqual(d.tasks[0]!.orders.map(o => String(o.id)))
+  for (const o of task.orders) expect((await cr.order(task.id, o.id)).id).toBe(o.id)
+  for (const orderId of ['0', 0, d.tasks[0]!.orders[0]!.id]) await expect(call('orderGet', { orderId })).rejects.toThrow()
+})
+
+test('tracking rounds heading and speed while keeping fractional coordinates', async () => {
+  const call = demoCall(demoState()), point = { lat: 55.123, lon: 37.456 }
+  for (const [direction, speed] of [[332.9296875, 1], [1, 1.8]])
+    await expect(call('courierTrackingUpdate', { point, direction, speed })).rejects.toThrow()
+  const cr = new Courier(async (method, p) => {
+    expect(p).toEqual({ point, direction: 333, speed: 2 })
+    return call(method, p)
+  }, false)
+  await cr.position({ ...point, direction: 332.9296875, speed: 1.8 })
+})

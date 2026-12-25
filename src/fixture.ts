@@ -74,7 +74,7 @@ export function demoCall(d: Demo, now = Date.now()): Call {
   const asTask = (t: DTask, orders = t.orders) => ({
     taskId: d.branch === 'tasks' ? String(t.id) : t.id, title: t.title, status: 'ready', isMultidrop: t.orders.length > 1,
     deliveryTimeInfo: { courierInterval: t.orders[0] ? 'до ' + t.orders[0].to : '', clientInterval: t.orders[0] ? t.orders[0].from + '–' + t.orders[0].to : '' },
-    orders: orders.map(o => full(o, t)), ...(d.branch === 'tasks' ? { compactOrders: orders.map(compact) } : {}),
+    orders: orders.map(o => d.branch === 'orders' ? { ...full(o, t), id: 0 } : full(o, t)), ...(d.branch === 'tasks' ? { compactOrders: orders.map(compact) } : {}),
     ...(t.rework?.kind === 'redelivery' ? { redeliveryId: t.rework.id, redeliveryStatus: 'REDELIVERY_STATUS_' + t.rework.state } : {}),
     ...(t.rework?.kind === 'return' ? { returnId: t.rework.id, returnStatus: 'RETURNING_STATUS_' + t.rework.state } : {}),
   })
@@ -158,7 +158,11 @@ export function demoCall(d: Demo, now = Date.now()): Call {
     orderDeliveryTaskList: p => list(p.filter === 'delivering'),
     getCourierTask: p => { const t = visible().find(t => String(t.id) === p.taskId); if (!t) throw no('Рейс не найден'); return { task: asTask(t) } },
     getCourierTaskOrder: p => { const { t, o } = find(p.orderId); return { task: asTask(t, [o]) } },
-    orderGet: p => { const { t, o } = find(text(p.orderId)); return { order: full(o, t) } },
+    orderGet: p => {
+      if (typeof p.orderId !== 'string' || !p.orderId || p.orderId === '0') throw no('order not found')
+      const { t, o } = find(p.orderId)
+      return { order: { ...full(o, t), id: o.id + 100000 } }
+    },
     updateCourierTaskOrderState: p => { const { t, o } = find(p.orderId); move(o, T(p.state)); return { task: asTask(t, [o]) } },
     updateCourierTaskAllOrdersStates: p => {
       const t = visible().find(t => String(t.id) === p.taskId)!
@@ -178,7 +182,10 @@ export function demoCall(d: Demo, now = Date.now()): Call {
     returningGet: p => ({ returning: reworkBody(reworkOf('return', p.id), 'RETURNING_STATUS_') }),
     updateRedeliveryStatus: p => { setRework('redelivery', p); return {} },
     updateReturningStatus: p => { setRework('return', p); return {} },
-    courierTrackingUpdate: () => ({}),
+    courierTrackingUpdate: p => {
+      for (const n of [p.direction, p.speed]) if (!Number.isInteger(n) || n < -2147483648 || n > 2147483647) throw no('expected int32')
+      return {}
+    },
     getWorkshiftList: p => ({ workshifts: [{ shiftId: 9002, windowOpen: p.end + ' 10:00:00', windowClose: p.end + ' 16:00:00' }, { shiftId: 9001, windowOpen: p.start + ' 12:00:00', windowClose: p.start + ' 18:00:00' }] }),
     getWorkshiftStatistics: p => { if (!Array.isArray(p.shift_id)) throw no('error proxy: proto: syntax error'); return { sections: [{ section: 'Доставка', fields: [{ name: 'Вручено заказов', value: '14', description: '' }, { name: 'Вовремя', value: '93 %', description: 'Учебное значение' }] }, { section: 'Возвраты', fields: [{ name: 'Оформлено', value: '1', description: '' }] }] } },
   }
