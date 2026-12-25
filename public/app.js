@@ -210,12 +210,11 @@ function ready() {
   if (resumeScan) { resumeScan = false; if ($('[data-scan]') && !$('.flash.bad')) startScan() }
 }
 document.addEventListener('click', e => {
-  const t = e.target.closest('[data-dialog],[data-close],[data-copy],[data-scan-start],[data-scan-stop],[data-push-on],[data-push-off],[data-push-test],[data-share]')
+  const t = e.target.closest('[data-dialog],[data-close],[data-scan-start],[data-scan-stop],[data-push-on],[data-push-off],[data-push-test],[data-share]')
   if (!t) return
   const d = t.dataset, failed = () => toast('Не получилось. Попробуйте ещё раз')
   if (d.dialog) document.getElementById(d.dialog).showModal()
   else if ('close' in d) t.closest('dialog').close()
-  else if ('copy' in d) navigator.clipboard.writeText(d.copy).then(() => toast('Адрес скопирован'), failed)
   else if ('scanStart' in d) { lastCode = ''; startScan() }
   else if ('scanStop' in d) stopScan()
   else if ('pushOn' in d) pushOn().catch(failed)

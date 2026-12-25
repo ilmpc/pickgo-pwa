@@ -63,7 +63,11 @@ form.card.inline{display:flex}
 summary{list-style:none}summary::-webkit-details-marker{display:none}
 summary.link::after{content:" ▾"}
 summary.link{display:block;line-height:44px}
-.map{display:block;padding:8px 0;color:#12654f;font-weight:650;overflow-wrap:anywhere}
+.destination{display:flex;align-items:center;gap:12px;margin:4px 0 10px}
+.destination p{flex:1;min-width:0;margin:0;line-height:1.35;white-space:pre-line;-webkit-user-select:text;user-select:text}
+.route{flex:none;display:grid;place-items:center;width:48px;height:48px;border-radius:15px;background:#e6ebe2;color:var(--dark)}
+.route:active{background:var(--lime)}
+.comment-dot{display:inline-block;width:12px;height:12px;margin-left:6px;border-radius:50%;vertical-align:1px;background:#ffcf24;border:1.5px solid #876100}
 .items{list-style:none;margin:0;padding:0}
 .items li{display:flex;justify-content:space-between;gap:14px;padding:9px 0;border-top:1px solid var(--line)}
 .items b{white-space:nowrap}.items em{font-style:normal;color:#2a6a9c}

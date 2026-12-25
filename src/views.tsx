@@ -5,7 +5,7 @@ import type { RpcError } from './rpc'
 import type { Notice } from './watch'
 import * as m from './model'
 
-export type Ctx = { write: boolean, flash: { text: string, bad?: boolean } | null, path: string }
+export type Ctx = { commented?: ReadonlySet<string>, write: boolean, flash: { text: string, bad?: boolean } | null, path: string }
 
 const STATE: Record<m.State, string> = {
   ACCEPTED: 'Ожидает сборки', PICKING: 'Собирается', READY: 'Собран', EXTRACTING_STARTED: 'Изымается', LOADING: 'Погрузка', EXTRACTING_FINISHED: 'У меня',
@@ -74,13 +74,24 @@ const Call = (p: { ctx: Ctx, person: m.Person }) => !p.person.phone
   : <a class="link" href={'tel:' + p.person.phone}>Позвонить</a>
 
 /** Маршрут от текущего места. Координаты точнее, без них Яндекс ищет по адресу. */
-export const mapUrl = ({ lat, lon, address }: m.Place) => 'https://yandex.ru/maps/?rtt=auto&rtext=~' + encodeURIComponent(lat !== null && lon !== null ? `${lat},${lon}` : address)
+export function mapUrl({ lat, lon, address }: m.Place) {
+  // Уточнения для входа нужны у двери, но не для поиска дома.
+  const street = address.split(/[,;\n]\s*(?:кв\.?\s*\d|квартира|подъезд|этаж|домофон|код двери)/i)[0]!.trim()
+  const destination = lat !== null && lon !== null && Math.abs(lat) <= 90 && Math.abs(lon) <= 180 ? `${lat},${lon}` : street
+  return 'https://yandex.ru/maps/?rtt=auto&rtext=~' + encodeURIComponent(destination)
+}
 
 function Address(p: { place: m.Place }) {
   const { lat, lon, address } = p.place
   if (!address && (lat === null || lon === null)) return <p>Адрес не пришёл</p>
-  return <><a class="map" hx-boost="false" href={mapUrl(p.place)} target="_blank" rel="noreferrer">{address || 'Точка на карте'}</a>
-    {address && <button type="button" class="link" data-copy={address}>Скопировать адрес</button>}</>
+  return <div class="destination">
+    <p>{address || 'Точка на карте'}</p>
+    <a class="route" aria-label="Маршрут" hx-boost="false" href={mapUrl(p.place)} target="_blank" rel="noopener noreferrer">
+      <svg viewBox="0 0 24 24" width="25" height="25" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M8 18h9a3 3 0 0 0 0-6H7a3 3 0 0 1 0-6h13 M16 2l4 4-4 4 M8 18a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0" />
+      </svg>
+    </a>
+  </div>
 }
 
 export function Failure(p: { ctx: Ctx, error: RpcError }) {
@@ -145,10 +156,10 @@ const tone = (o: m.Order) => m.stop(o) ? 'bad' : m.isWaiting(o.state) ? 'wait' :
 const StateLabel = (p: { o: m.Order }) => <b class={'state ' + tone(p.o)}>{m.stop(p.o) && p.o.state !== 'CANCELED' && p.o.state !== 'UNKNOWN' ? 'Не оплачен' : STATE[p.o.state]}</b>
 const interval = (o: m.Order) => o.from || o.to ? `Клиент ждёт ${o.from}${o.to ? '–' + o.to : ''}` : ''
 
-function Stop(p: { o: m.Order, n?: number }) {
+function Stop(p: { o: m.Order, ctx: Ctx, n?: number }) {
   const { o } = p
   return <a class="row" href={orderUrl(o)}>{p.n && <i>{p.n}</i>}<div>
-    <strong>№ {m.shortNumber(o.number)}</strong> <StateLabel o={o} /><p>{o.address || 'Адрес в карточке заказа'}</p><small>{interval(o)}</small> <Badges o={o} />
+    <strong>№ {m.shortNumber(o.number)}{(o.comment || (!o.commentKnown && p.ctx.commented?.has(orderUrl(o)))) && <span class="comment-dot" role="img" aria-label="Есть комментарий" />}</strong> <StateLabel o={o} /><p>{o.address || 'Адрес в карточке заказа'}</p><small>{interval(o)}</small> <Badges o={o} />
     {o.comment && !m.CLOSED.includes(o.state) && <p class="note wish">{o.comment}</p>}
   </div></a>
 }
@@ -170,7 +181,7 @@ export function TasksPage(p: { ctx: Ctx, lists: m.Lists, notices: Notice[], stal
       : <article class="card">
         {t.orders.length > 1 && <a class="cardhead" href={taskUrl(t.id)}><strong>{taskTitle(t)}</strong><span>{plural(t.orders.length, 'заказ', 'заказа', 'заказов')} · открыть рейс</span></a>}
         {t.orders.toSorted((a, b) => m.deliveryRank(a.state) - m.deliveryRank(b.state)).map(o =>
-          <Stop o={o} n={t.orders.length > 1 ? t.orders.indexOf(o) + 1 : undefined} />)}
+          <Stop o={o} ctx={p.ctx} n={t.orders.length > 1 ? t.orders.indexOf(o) + 1 : undefined} />)}
       </article>)}
     {!tasks.length && (p.offShift ? <section class="empty"><h2>Смена не начата</h2><p>Выберите время, и заказы появятся здесь</p><a class="button" href="/shift">Выйти на смену</a></section>
       : <section class="empty"><h2>Заказов на доставку пока нет</h2><p>{p.ctx.write ? 'Список обновляется сам, пока экран открыт' : 'Лента прислала пустой список. Если смена не начата, начните её в штатном приложении'}</p></section>)}
@@ -194,7 +205,7 @@ export function TaskPage(p: { ctx: Ctx, task: m.Task, tasks: boolean, cells: Map
     <h1>{taskTitle(t)}</h1>
     <p>Закрыто {t.orders.length - active.length} из {t.orders.length}{t.clientInterval ? ` · Клиенты ждут ${t.clientInterval}` : ''}{t.returnBy ? ` · Вернуться к ${t.returnBy}` : ''}</p>
     {active.some(o => left(p.cells?.get(o.id))) && <a class="button" href={url + '/pickup'}>Изъять из ячеек</a>}
-    {groups.filter(g => g[1].length).map(([title, list]) => <><h2>{title}</h2><article class="card">{list.map(o => <Stop o={o} n={t.orders.indexOf(o) + 1} />)}</article></>)}
+    {groups.filter(g => g[1].length).map(([title, list]) => <><h2>{title}</h2><article class="card">{list.map(o => <Stop o={o} ctx={p.ctx} n={t.orders.indexOf(o) + 1} />)}</article></>)}
     <footer>{can.length > 0 && !wait.length ? <Confirm id="go" open="Выехать к клиенту" title="Все заказы в машине?" text={`Клиенты увидят, что вы в пути. Заказов: ${can.length}`} yes="Да, выезжаю" action={url + '/depart'}>{docs > 0 && <Check name="docs">Взял документы с печатями, по 2 экземпляра. B2B-заказов: {docs}</Check>}{p.cells === null && <Bags />}</Confirm>
       : wait.length > 0 && active.some(o => m.isLoaded(o.state) || o.state === 'READY') ? <small>Выехать можно, когда погружены все заказы. Осталось: № {wait.map(o => m.shortNumber(o.number)).join(', № ')}</small> : null}
       {!active.length && <a class="button" href="/tasks">К заказам</a>}</footer>

@@ -23,6 +23,18 @@ export function createApp(store: Store, push: Push, cfg: Config) {
   const flashes = new Map<string, Flash>()
   const branches = new Map<string, { tasks: boolean, at: number }>()
   const lastLists = new Map<string, { lists: m.Lists, at: number }>()
+  // Одна сессия. Сохраняем только наличие заметки, пока заказ в рейсе.
+  const commented = new Set<string>()
+  function trackComments(lists: m.Lists) {
+    const active = new Set<string>()
+    for (const t of [...lists.ready, ...lists.way]) for (const o of t.orders) {
+      const url = orderUrl(o.taskId, o.id)
+      active.add(url)
+      if (o.comment) commented.add(url)
+      else if (o.commentKnown) commented.delete(url)
+    }
+    for (const url of commented) if (!active.has(url)) commented.delete(url)
+  }
   const pending = new Map<string, Promise<RowResult>>()
   const locks = new Map<string, Promise<unknown>>()
 
@@ -45,7 +57,7 @@ export function createApp(store: Store, push: Push, cfg: Config) {
     const known = branches.get(s.id)
     if (known && Date.now() - known.at < 300e3) return new Courier(call(s), known.tasks)
     const c = await Courier.open(call(s))
-    if (known && known.tasks !== c.tasks) { lastLists.delete(s.id); s.snapshot = null; s.last = '' }
+    if (known && known.tasks !== c.tasks) { lastLists.delete(s.id); commented.clear(); s.snapshot = null; s.last = '' }
     branches.set(s.id, { tasks: c.tasks, at: Date.now() })
     return c
   }
@@ -54,7 +66,7 @@ export function createApp(store: Store, push: Push, cfg: Config) {
   const ctx = (s: Session | null, path = ''): v.Ctx => {
     const flash = s && flashes.get(s.id)
     if (s) flashes.delete(s.id)
-    return { write: !s || canWrite(s), flash: flash || null, path }
+    return { commented, write: !s || canWrite(s), flash: flash || null, path }
   }
   const html = (c: C, node: any, status: 200 | 404 = 200) => c.html('<!doctype html>' + node.toString(), status)
   const go = (c: C, url: string, flash?: Flash) => {
@@ -207,7 +219,7 @@ export function createApp(store: Store, push: Push, cfg: Config) {
     let after: Awaited<ReturnType<typeof setStore>> | undefined
     const bad = await command(s, 'shift', 'store', async () => { after = await setStore(call(s), id) })
     // Настройки и списки заказов могли относиться к прежнему магазину.
-    branches.delete(s.id); lastLists.delete(s.id); s.snapshot = null; s.last = ''
+    branches.delete(s.id); lastLists.delete(s.id); commented.clear(); s.snapshot = null; s.last = ''
     if (bad) return go(c, '/shift', bad)
     return go(c, '/shift', after!.hubId === id ? { text: `Магазин: ${after!.hub || store.name}` } : { bad: true, text: 'Лента не подтвердила смену магазина. Проверьте, какой указан ниже' })
   })
@@ -219,6 +231,7 @@ export function createApp(store: Store, push: Push, cfg: Config) {
     let lists: m.Lists, notices: Notice[] = [], stale = 0
     try {
       lists = await (await courier(s)).lists()
+      trackComments(lists)
       const snap = snapshot(lists)
       notices = diff(s.snapshot, snap)
       s.snapshot = snap
@@ -271,7 +284,10 @@ export function createApp(store: Store, push: Push, cfg: Config) {
     if (o.paid === null) o.paid = task?.orders.find(x => x.id === id)?.paid ?? null
     const gone = !m.CLOSED.includes(o.state) && !task?.orders.some(x => x.id === id)
     if (gone && c.req.method !== 'GET') throw new RpcError('bad', v.GONE)
-    return { cr, o, task, url: orderUrl(t, id), gone }
+    const url = orderUrl(t, id)
+    if (!gone && o.comment) commented.add(url)
+    else commented.delete(url)
+    return { cr, o, task, url, gone }
   }
   const O = '/tasks/:t/orders/:o'
 
@@ -476,7 +492,9 @@ export function createApp(store: Store, push: Push, cfg: Config) {
       if (!s || s.dead || !store.subs(id).length || Date.now() - s.seen > 12 * 3600e3) return 0
       let notices: Notice[]
       try {
-        const snap = snapshot(await (await courier(s)).lists())
+        const lists = await (await courier(s)).lists()
+        trackComments(lists)
+        const snap = snapshot(lists)
         notices = diff(s.snapshot, snap)
         s.snapshot = snap
         pause.delete(id)

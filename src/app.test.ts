@@ -615,3 +615,53 @@ describe('обновление и раздел смены', () => {
     expect(await r.get('/shift/past?start=2020-01-01&end=2020-02-01')).not.toContain('№ 0045')
   })
 })
+
+describe('маршрут и комментарии', () => {
+  test('полный адрес выделяется отдельно от кнопки маршрута, без копирования', async () => {
+    const r = await onShift('orders')
+    const address = 'Учебный проспект, 12, кв. 21, подъезд 3, этаж 5, домофон 21'
+    r.demo(d => { d.tasks[0]!.orders[0]!.address = address })
+    const page = await r.get(A)
+    expect(page).toContain('<p>' + address + '</p>')
+    expect(page).toContain('aria-label="Маршрут" hx-boost="false"')
+    expect(page).toContain('rtext=~59.913%2C30.297')
+    expect(page).toContain('target="_blank" rel="noopener noreferrer"')
+    expect(page).not.toContain('Скопировать адрес')
+    expect(page).not.toContain('data-copy')
+    expect(mapUrl({ address, lat: null, lon: 30 })).toEndWith('~' + encodeURIComponent('Учебный проспект, 12'))
+    expect(await r.get('/rework/return/72')).not.toContain('data-copy')
+  })
+
+  test('точка из списка или из открытой карточки, повторное чтение списка не вызывает orderGet', async () => {
+    const d = demoState('orders')
+    await startShift(demoCall(d), { end: '23:59' })
+    let mode = 'missing', reads = 0
+    const r = rig({ write: true, fetch: async (method, p) => {
+      if (method === 'authTokenGet') return { token: 'T' }
+      if (method === 'orderGet') reads++
+      const result = await demoCall(d)(method, p)
+      if (method === 'orderDeliveryTaskList') for (const t of result.tasks) for (const o of t.orders) {
+        delete o.comment
+        delete o.comments
+        if (mode === 'blank') { o.comment = '   '; o.comments = { courierComment: '\n ', pickerComment: 'Тест' } }
+        if (mode === 'list' && o.hubOrderId === '1843') o.comments = { courierComment: 'Тест' }
+      }
+      return result
+    } })
+    const dot = 'aria-label="Есть комментарий"'
+    expect(await r.get('/tasks')).not.toContain(dot)
+    await r.get(A)
+    for (const path of ['/tasks', '/tasks', '/tasks/501']) {
+      const page = await r.get(path)
+      expect(page.split(dot)).toHaveLength(2)
+      expect(page).toContain('№ 1842<span class="comment-dot"')
+      expect(page).not.toContain('Код домофона')
+    }
+    expect(reads).toBe(1)
+    mode = 'blank'
+    expect(await r.get('/tasks')).not.toContain(dot)
+    mode = 'list'
+    expect(await r.get('/tasks')).toContain('№ 1843<span class="comment-dot"')
+    expect(reads).toBe(1)
+  })
+})

@@ -104,7 +104,7 @@
 
 **Код.** O._onRouteButtonPressed 0x11c103c вызывает выбор Яндекс Навигатора или карт, долгое нажатие 0x11c0e38 открывает выбор приложения. В B есть convertCoords и multidropCoords. D/order_delivery_info_model 0xaca63c содержит tripNumber, pointNumber, totalDeliveryPointCount и commonDeliveryOrders. Карточка клиента и карта рейса решают разные задачи.
 
-**PWA.** Для текущей остановки открывать карты по проверенным latitude/longitude. При отсутствии координат предлагать копирование отображаемого адреса. Не отправлять в карты комментарии, ФИО, телефон и весь маршрут без выбора курьера. Сохранять текущий заказ перед уходом из Safari. Не переводить в WAITING_CLIENT автоматически при возврате из навигатора.
+**PWA.** Для текущей остановки открывать карты по проверенным latitude/longitude. При отсутствии координат кнопка «Маршрут» открывает Яндекс Карты по адресу дома. Полный текст адреса можно выделить долгим нажатием. Не отправлять в карты комментарии, ФИО, телефон и весь маршрут без выбора курьера. Сохранять текущий заказ перед уходом из Safari. Не переводить в WAITING_CLIENT автоматически при возврате из навигатора.
 
 **Код.** S/sensors/location_service содержит _poll, _safeCurrentPosition, _isNearAnyPoint, _isSendOverdue и _trackPosition → _sendPosition 0x9ca330 → courierTrackingUpdate. Объект point с lat/lon плюс speed и direction. В D/work_shift_hub_info_model есть areaRadiusM, в D/order_hub_info_model — hubAreaRadius и deliveryConfirmDistance. RU courierOrderScreen.farAwayFromHub и farAwayFromClient — разные предупреждения. В O._onArrivedButtonPressed есть вызов detectFake 0x11bfd9c. Фиксированный порог, приоритет настроек и обязательный интервал трекинга не доказаны.
 
