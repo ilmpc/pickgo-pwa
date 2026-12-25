@@ -34,6 +34,15 @@ export class Store {
   log(session: string, subject: string, action: string, outcome: string) {
     this.db.run('INSERT INTO journal VALUES(?,?,?,?,?)', [Date.now(), session.slice(0, 8), subject, action, outcome])
   }
+  deliveries(session: string, start: string, end: string) {
+    const from = Date.parse(start + 'T00:00:00+03:00'), until = Date.parse(end + 'T00:00:00+03:00') + 864e5
+    if (!Number.isFinite(from) || !Number.isFinite(until) || from >= until) return []
+    const rows = this.db.query(`SELECT at, substr(subject, 7) AS number FROM journal
+      WHERE session=? AND action='deliver' AND outcome='ok' AND subject LIKE 'order %'
+      AND at>=? AND at<? ORDER BY at DESC`).all(session.slice(0, 8), Math.max(from, Date.now() - 30 * 864e5), until) as { at: number, number: string }[]
+    const format = new Intl.DateTimeFormat('ru-RU', { timeZone: 'Europe/Moscow', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+    return rows.map(row => ({ time: format.format(row.at), number: row.number }))
+  }
   setting(key: string, make: () => string): string {
     const row = this.db.query('SELECT value FROM setting WHERE key=?').get(key) as { value: string } | null
     if (row) return row.value

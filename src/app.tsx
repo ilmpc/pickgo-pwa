@@ -292,7 +292,7 @@ export function createApp(store: Store, push: Push, cfg: Config) {
     if (a === 'depart' || a === 'extracted') {
       const cells = await cellsFor(cr, [o])
       if (left(cells, o.id)) return go(c, url + '/pickup', { bad: true, text: 'В ячейках остались пакеты этого заказа' })
-      if (!cells && a === 'extracted') return go(c, url, { bad: true, text: 'Не удалось проверить ячейки. Обновите заказ' })
+      if (!cells && a === 'extracted') return go(c, url, { bad: true, text: 'Не удалось проверить ячейки. Потяните экран вниз, чтобы проверить заказ' })
       if (!cells && a === 'depart' && !form.bags) return go(c, url, { bad: true, text: 'Ячейки не загрузились. Подтвердите, что все пакеты у вас' })
     }
     if (a === 'depart' && o.b2b && !form.docs) return go(c, url, { bad: true, text: 'Подтвердите, что взяли документы' })
@@ -335,8 +335,8 @@ export function createApp(store: Store, push: Push, cfg: Config) {
       const read = async () => (await cr.cells([id])).get(id)?.find(x => m.cellKey(x) === key)
       const [task, cell] = await Promise.all([cr.task(t, true), read()])
       const o = task.orders.find(x => x.id === id)
-      if (!o || !m.pickingUp(o, cr.tasks) || m.stop(o)) return { message: 'Заказ недоступен. Обновите рейс' }
-      if (!cell || cell.codes.length || cell.total !== Number(f.total)) return { message: 'Ячейка изменилась. Обновите рейс' }
+      if (!o || !m.pickingUp(o, cr.tasks) || m.stop(o)) return { message: 'Заказ недоступен. Потяните экран вниз, чтобы проверить рейс' }
+      if (!cell || cell.codes.length || cell.total !== Number(f.total)) return { message: 'Ячейка изменилась. Потяните экран вниз, чтобы проверить рейс' }
       // Отправляем только весь текущий остаток. Повтор старой формы ничего не добавит.
       if (f.check || !cell.left || count !== cell.left || !Number.isSafeInteger(count)) {
         return { left: cell.left, message: cell.left ? 'Остались пакеты. Проверьте ячейку' : undefined }
@@ -433,12 +433,13 @@ export function createApp(store: Store, push: Push, cfg: Config) {
 
   // ---- Статистика и профиль ----
   const day = (ms: number) => new Date(ms).toLocaleDateString('sv-SE', { timeZone: 'Europe/Moscow' })
-  app.get('/statistics', async c => {
+  app.get('/statistics', c => c.redirect('/shift/past' + new URL(c.req.url).search, 303))
+  app.get('/shift/past', async c => {
     const ok = (d?: string) => d && /^\d{4}-\d\d-\d\d$/.test(d) ? d : ''
     const end = ok(c.req.query('end')) || day(Date.now()), start = ok(c.req.query('start')) || day(Date.now() - 6 * 864e5)
     const cr = await courier(c.var.s), id = c.req.query('shift')
     const [shifts, sections] = await Promise.all([start <= end ? cr.shifts(start, end) : [], id ? cr.statistics(id).catch(e => { if (e instanceof RpcError && e.kind === 'rpc') return e.message; throw e }) : null])
-    return html(c, <v.StatisticsPage ctx={ctx(c.var.s, '/statistics')} start={start} end={end} shifts={shifts} selected={id || ''} sections={typeof sections === 'string' ? null : sections} error={typeof sections === 'string' ? sections : ''} />)
+    return html(c, <v.StatisticsPage ctx={ctx(c.var.s, '/shift')} deliveries={store.deliveries(c.var.s.id, start, end)} start={start} end={end} shifts={shifts} selected={id || ''} sections={typeof sections === 'string' ? null : sections} error={typeof sections === 'string' ? sections : ''} />)
   })
   app.get('/profile', c => html(c, <v.ProfilePage ctx={ctx(c.var.s, '/profile')} pushKey={push.key} />))
   // ---- Уведомления и координаты ----

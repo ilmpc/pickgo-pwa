@@ -40,7 +40,7 @@ export class Courier {
 
   async order(taskId: string, id: string): Promise<m.Order> {
     if (this.tasks) return this.pick(await this.call('getCourierTaskOrder', { taskId, orderId: id }), taskId, id)
-    if (!id || id === '0') throw new RpcError('bad', 'Обновите список заказов и откройте заказ снова')
+    if (!id || id === '0') throw new RpcError('bad', 'В списке заказов потяните экран вниз и откройте заказ снова')
     const result = legacyOrder((await this.call('orderGet', { orderId: id })).order)
     if (m.id(result.id) !== id) throw new RpcError('bad', 'Лента вернула другой заказ')
     return m.order(result, null, taskId)

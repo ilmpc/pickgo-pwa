@@ -14,13 +14,13 @@ const REFRESH = 20000
 let refreshedAt = Date.now()
 function refresh() {
   const app = $('#app')
-  if (document.hidden || !app?.dataset.live || $('dialog[open]') || $('details[open]') || $('.htmx-request')) return
+  if (loading || gesture || !app?.dataset.live || occupied() || $('details[open]')) return
   refreshedAt = Date.now()
   htmx.ajax('GET', location.pathname + location.search, { target: '#app', select: '#app', swap: 'outerHTML show:none' })
 }
 setInterval(refresh, REFRESH)
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) return stopScan()
+  if (document.hidden) { cancelPull(); return stopScan() }
   if (Date.now() - refreshedAt > 3000) refresh()
   locate()
 })
@@ -128,6 +128,83 @@ async function pushOff() {
 
 // ---- Экран ----
 let photo = null
+// Обработчик на document переживает замену #app. В Safari отменяем только
+// вертикальное движение вниз, которое взяли на себя, до нативного обновления.
+const pull = $('#pull')
+let gesture = null, loading = false, hidePull
+const threshold = 94
+function occupied() {
+  return document.hidden || stream || photo || $('dialog[open], [data-cell][aria-busy], .htmx-request, [data-edited], [data-scan]:not([hidden])')
+    || document.activeElement?.matches('input,textarea,select,[contenteditable]')
+}
+function indicator(state, text, distance = 0) {
+  clearTimeout(hidePull)
+  pull.hidden = !state
+  pull.dataset.state = state
+  pull.style.setProperty('--pull', Math.min(72, distance * .6) + 'px')
+  if ($('b', pull).textContent !== text) $('b', pull).textContent = text
+}
+function cancelPull() {
+  if (gesture?.dragging) indicator('', '')
+  gesture = null
+}
+document.addEventListener('input', e => {
+  const form = e.target.form
+  if (!form) return
+  const edited = [...form.elements].some(x => {
+    if (!x.matches('input:not([type=hidden]),textarea')) return false
+    return x.type === 'radio' || x.type === 'checkbox' ? x.checked !== x.defaultChecked : x.value !== x.defaultValue
+  })
+  form.toggleAttribute('data-edited', edited)
+})
+document.addEventListener('touchstart', e => {
+  cancelPull()
+  if (loading || scrollY > 0 || e.touches.length !== 1 || occupied() ||
+      e.target.closest('button,input,textarea,select,label,form,dialog,video,nav,[contenteditable],[data-cell]')) return
+  const { clientX: x, clientY: y } = e.touches[0]
+  if (x > 20 && x < innerWidth - 20) gesture = { x, y }
+}, { passive: true })
+document.addEventListener('touchmove', e => {
+  if (!gesture) return
+  if (e.touches.length !== 1 || scrollY > 0 || !e.cancelable || occupied()) return cancelPull()
+  const dy = e.touches[0].clientY - gesture.y, dx = Math.abs(e.touches[0].clientX - gesture.x)
+  if (dy <= 0 || dx >= dy) return cancelPull()
+  e.preventDefault()
+  gesture.dragging = true
+  gesture.armed = dy >= threshold
+  indicator(gesture.armed ? 'ready' : 'drag', gesture.armed ? 'Отпустите для обновления' : 'Потяните вниз', dy)
+}, { passive: false })
+document.addEventListener('touchcancel', cancelPull)
+document.addEventListener('touchend', () => {
+  const armed = gesture?.armed
+  cancelPull()
+  if (armed) reloadScreen()
+})
+$('[data-refresh]').addEventListener('click', reloadScreen)
+async function reloadScreen() {
+  if (loading || occupied()) return
+  loading = true
+  refreshedAt = Date.now()
+  const app = $('#app'), url = location.href
+  indicator('loading', 'Загрузка…')
+  try {
+    const response = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(40000) })
+    const html = await response.text()
+    if (!app.isConnected || location.href !== url || occupied()) return indicator('', '')
+    if (!response.ok || !html.includes('id="app"') || html.includes('data-load-error')) throw Error()
+    if (response.redirected || !document.documentElement.dataset.v || response.headers.get('X-App') !== document.documentElement.dataset.v) {
+      location.replace(response.url)
+      return
+    }
+    htmx.swap(app, html, { swapStyle: 'outerHTML', settleDelay: 0 }, { select: '#app' })
+    indicator('done', 'Обновлено')
+    hidePull = setTimeout(() => indicator('', ''), 650)
+  } catch {
+    indicator('error', 'Не удалось загрузить. Потяните ещё раз')
+    hidePull = setTimeout(() => indicator('', ''), 4000)
+  } finally { loading = false }
+}
+
 function ready() {
   showGeo(); pushView().catch(() => toast('Не удалось проверить уведомления'))
   if (resumeScan) { resumeScan = false; if ($('[data-scan]') && !$('.flash.bad')) startScan() }
@@ -168,8 +245,8 @@ document.addEventListener('htmx:beforeRequest', e => {
 document.addEventListener('htmx:beforeSwap', () => { stopScan(); photo = null })
 document.addEventListener('htmx:afterSettle', ready)
 document.addEventListener('htmx:sendError', () => toast('Нет связи. Проверьте статус после восстановления'))
-document.addEventListener('htmx:timeout', () => toast('Ответа нет. Обновите экран и проверьте статус'))
-document.addEventListener('htmx:responseError', () => toast('Сервер вернул ошибку. Обновите экран'))
+document.addEventListener('htmx:timeout', () => toast('Ответа нет. Потяните экран вниз и проверьте статус'))
+document.addEventListener('htmx:responseError', () => toast('Сервер вернул ошибку. Потяните экран вниз для повтора'))
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js')
   navigator.serviceWorker.addEventListener('message', e => {
@@ -209,9 +286,7 @@ async function extractRow(row, check = false) {
   delete button.dataset.check
   message.textContent = result.message || ''
   if (result.left == null) {
-    button.textContent = 'Обновить'
-    button.disabled = false
-    button.onclick = e => { e.preventDefault(); location.reload() }
+    button.textContent = 'Недоступно'
     return
   }
   d.left = String(result.left)

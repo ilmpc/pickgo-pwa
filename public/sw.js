@@ -1,5 +1,5 @@
 // Хранятся только статические файлы. Страницы с заказами в кэш не попадают.
-const CACHE = 'pickgo-2', FILES = ['/app.css', '/app.js', '/htmx.js', '/icon.png', '/offline.html']
+const CACHE = 'pickgo-3', FILES = ['/app.css', '/app.js', '/htmx.js', '/icon.png', '/offline.html']
 self.addEventListener('install', e => { self.skipWaiting(); e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES))) })
 self.addEventListener('activate', e => e.waitUntil((async () => {
   for (const k of await caches.keys()) if (k !== CACHE) await caches.delete(k)

@@ -172,7 +172,7 @@ describe('рейс', () => {
 
   test('экраны открываются, запрос с чужого сайта отклонён', async () => {
     const r = await onShift()
-    for (const p of ['/tasks', '/tasks?tab=way', '/tasks/501', '/shift', '/statistics', '/statistics?shift=9001&start=2026-01-01&end=2026-01-07', '/profile']) expect((await r.req('GET', p)).status).toBe(200)
+    for (const p of ['/tasks', '/tasks?tab=way', '/tasks/501', '/shift', '/shift/past', '/shift/past?shift=9001&start=2026-01-01&end=2026-01-07', '/profile']) expect((await r.req('GET', p)).status).toBe(200)
     expect((await r.req('POST', A + '/take', { state: 'READY' }, 'https://evil.test')).status).toBe(403)
   })
 })
@@ -198,7 +198,7 @@ describe('контракт Ленты', () => {
     ])
   })
   test('итоги: номер смены уходит списком, отказ не ломает экран', async () => {
-    const r = await onShift('orders'), url = '/statistics?start=2026-01-01&end=2026-01-07&shift=9001'
+    const r = await onShift('orders'), url = '/shift/past?start=2026-01-01&end=2026-01-07&shift=9001'
     expect(await r.get(url)).toContain('Вручено заказов')
     expect(await r.get('/tasks/501/orders/1842/pickup')).toContain('в заказе 3 пакета')
     const bad = rig({ write: false, fetch: (x, p) => x === 'authTokenGet' ? { token: 'T' } : x === 'getWorkshiftStatistics' ? { error: { message: 'сбой' } } : demoCall(demoState('orders'))(x, p) })
@@ -558,5 +558,60 @@ describe('общая выдача', () => {
     const merged = m.deliveries({ ready: [t], way: [{ ...t, orders: t.orders.slice(1) }], hub: null })
     expect(merged).toHaveLength(1)
     expect(merged[0]!.orders).toHaveLength(2)
+  })
+})
+
+describe('обновление и раздел смены', () => {
+  test('три подписанные иконки и доступная команда обновления на каждом экране', async () => {
+    const r = await onShift('orders')
+    for (const [path, label] of [['/tasks', 'Заказы'], [A, 'Заказы'], [A + '/pickup', 'Заказы'], ['/shift', 'Смена'], ['/shift/past', 'Смена'], ['/profile', 'Профиль']] as const) {
+      const page = await r.get(path), nav = page.match(/<nav[^>]*>(.*?)<\/nav>/s)![1]!
+      expect(nav.match(/<svg /g)).toHaveLength(3)
+      expect(nav.match(/aria-current="page"/g)).toHaveLength(1)
+      expect(nav).toContain(`aria-label="${label}" aria-current="page"`)
+      expect(page).toContain('class="sr-refresh"')
+      expect(page).toContain('id="pull" role="status"')
+      expect(page).not.toContain('>Обновить<')
+    }
+  })
+
+  test('переход со старого адреса сохраняет период, данные запрашиваются по вкладке', async () => {
+    const d = demoState('orders'), calls: string[] = []
+    const r = rig({ write: true, fetch: (method, p) => {
+      calls.push(method)
+      return method === 'authTokenGet' ? { token: 'T' } : demoCall(d)(method, p)
+    } })
+    const current = await r.get('/shift')
+    expect(current).toContain('aria-current="page">Текущее')
+    expect(calls).not.toContain('getWorkshiftList')
+    expect(calls).not.toContain('getWorkshiftStatistics')
+    expect(await r.get('/shift/store')).toContain('class="back" href="/shift"')
+    calls.length = 0
+    const query = '?start=2026-01-01&end=2026-01-07&shift=9001'
+    const old = await r.req('GET', '/statistics' + query)
+    expect(old.status).toBe(303)
+    expect(old.headers.get('location')).toBe('/shift/past' + query)
+    expect(calls).toEqual([])
+    const past = await r.get('/shift/past')
+    expect(past).toContain('aria-current="page">Прошлое')
+    expect(calls).toContain('getWorkshiftList')
+    expect(calls).not.toContain('getWorkshiftStatistics')
+    const selected = await r.get('/shift/past' + query)
+    expect(selected).toContain('class="back" href="/shift/past?start=2026-01-01&amp;end=2026-01-07"')
+    expect(calls).toContain('getWorkshiftStatistics')
+    expect(calls).not.toContain('staffWorkshiftStart_v2')
+  })
+
+  test('журнал показывает только успешные вручения за период и короткие номера', async () => {
+    const r = await onShift('orders')
+    r.store.log('me', 'order 12345670045', 'deliver', 'ok')
+    r.store.log('me', 'order 12345670046', 'deliver', 'network')
+    r.store.log('me', 'order 12345670047', 'arrive', 'ok')
+    const page = await r.get('/shift/past')
+    expect(page).toContain('№ 0045')
+    expect(page).not.toContain('12345670045')
+    expect(page).not.toContain('№ 0046')
+    expect(page).not.toContain('№ 0047')
+    expect(await r.get('/shift/past?start=2020-01-01&end=2020-02-01')).not.toContain('№ 0045')
   })
 })

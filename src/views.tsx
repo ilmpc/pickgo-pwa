@@ -19,7 +19,10 @@ const taskUrl = (id: string) => '/tasks/' + encodeURIComponent(id)
 const orderUrl = (o: m.Order) => `${taskUrl(o.taskId)}/orders/${encodeURIComponent(o.id)}`
 
 function Page(p: { ctx: Ctx, title: string, back?: string, live?: boolean, nav?: boolean, children?: Child }) {
-  const tab = (href: string, text: string) => <a href={href} aria-current={p.ctx.path === href ? 'page' : undefined}>{text}</a>
+  const tab = (href: string, text: string, path: string) =>
+    <a href={href} aria-label={text} aria-current={p.ctx.path === href ? 'page' : undefined}>
+      <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={path} /></svg>
+    </a>
   return <html lang="ru" data-v={VERSION}><head>
     <meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="theme-color" content="#f5f6f1" /><meta name="htmx-config" content='{"allowEval":false,"includeIndicatorStyles":false,"historyCacheSize":0,"timeout":40000}' />
@@ -36,8 +39,14 @@ function Page(p: { ctx: Ctx, title: string, back?: string, live?: boolean, nav?:
         {p.ctx.flash && <p class={'flash' + (p.ctx.flash.bad ? ' bad' : '')} role={p.ctx.flash.bad ? 'alert' : 'status'}>{p.ctx.flash.text}</p>}
         {p.children}
       </main>
-      {p.nav !== false && <nav>{tab('/tasks', 'Заказы')}{tab('/shift', 'Смена')}{tab('/statistics', 'Итоги')}{tab('/profile', 'Профиль')}</nav>}
+      {p.nav !== false && <nav aria-label="Основные разделы">
+        {tab('/tasks', 'Заказы', 'M3 7l9-5 9 5v10l-9 5-9-5z M3 7l9 5 9-5 M12 12v10 M7.5 4.5l9 5')}
+        {tab('/shift', 'Смена', 'M6 4h12a3 3 0 0 1 3 3v11a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3z M7 2v4 M17 2v4 M3 9h18 M9 15l2 2 4-4')}
+        {tab('/profile', 'Профиль', 'M16 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0 M4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1')}
+      </nav>}
     </div>
+    <button class="sr-refresh" type="button" data-refresh>Обновить экран</button>
+    <div id="pull" role="status" aria-live="polite" hidden><span aria-hidden="true">↓</span><b></b></div>
     <p id="toast" role="alert" hidden></p>
   </body></html>
 }
@@ -78,17 +87,24 @@ export function Failure(p: { ctx: Ctx, error: RpcError }) {
   const auth = p.error.kind === 'auth'
   return <Page ctx={p.ctx} title="Нет данных" >
     <h1>{auth ? 'Лента не приняла вход' : 'Не удалось получить данные'}</h1>
-    <p role="alert">{p.error.message}</p>
+    <p data-load-error role="alert">{p.error.message}</p>
     {p.error.trace && <p><small>Обращение {p.error.trace}</small></p>}
     <a class="button" href={auth ? '/tasks' : p.ctx.path || '/tasks'}>Повторить</a>{!auth && <a class="button secondary" href="/tasks">К заказам</a>}
   </Page>
 }
 
+function ShiftTabs({ past = false }: { past?: boolean }) {
+  return <div class="shift-tabs" role="group" aria-label="Смена">
+    <a href="/shift" aria-current={!past ? 'page' : undefined}>Текущее</a>
+    <a href="/shift/past" aria-current={past ? 'page' : undefined}>Прошлое</a>
+  </div>
+}
+
 export function ShiftPage(p: { ctx: Ctx, shift: Shift | null }) {
   const s = p.shift
-  if (!s) return <Page ctx={p.ctx} title="Смена"><h1>Смена</h1><p>Чтение профиля смены идёт через метод записи, поэтому в режиме чтения оно выключено. Начните смену в штатном приложении, заказы появятся здесь.</p><a class="button" href="/tasks">К заказам</a></Page>
+  if (!s) return <Page ctx={p.ctx} title="Смена"><h1>Смена</h1><ShiftTabs /><p>Чтение профиля смены идёт через метод записи, поэтому в режиме чтения оно выключено. Начните смену в штатном приложении, заказы появятся здесь.</p><a class="button" href="/tasks">К заказам</a></Page>
   if (s.active) return <Page ctx={p.ctx} title="Смена">
-    <h1>Смена идёт</h1>
+    <h1>Смена идёт</h1><ShiftTabs />
     <dl class="card"><dt>Магазин</dt><dd>{s.hub}</dd><dt>Время</dt><dd>{s.start}–{s.end || 'не указано'}</dd><dt>Транспорт</dt><dd>{s.isCar ? 'Машина' : 'Не машина'}{s.number ? ', ' + s.number : ''}</dd></dl>
     <p>Смена закончится сама в указанное время. Начатые доставки останутся в списке.</p>
     <a class="button" href="/tasks">К заказам</a>
@@ -99,9 +115,9 @@ export function ShiftPage(p: { ctx: Ctx, shift: Shift | null }) {
   </Page>
   const why = !s.courier ? 'В профиле указана роль сборщика. Это приложение работает только с доставкой' : s.unsupported
   return <Page ctx={p.ctx} title="Выход на смену">
-    <h1>Выход на смену</h1>
+    <h1>Выход на смену</h1><ShiftTabs />
     <section class="card person"><p>Магазин<br /><strong>{s.hub || 'Не выбран'}</strong></p>{s.stores.length > 0 && <a class="link" href="/shift/store">Выбрать другой</a>}</section>
-    {why ? <p class="flash bad" role="alert">{why}</p> : !s.ends.length && !s.durations.length ? <><p class="flash">Доступного времени пока нет</p><a class="button" href="/shift">Обновить</a></> :
+    {why ? <p class="flash bad" role="alert">{why}</p> : !s.ends.length && !s.durations.length ? <p class="flash">Доступного времени пока нет. Потяните экран вниз, чтобы проверить ещё раз.</p> :
       <form method="post" action="/shift" class="stack" hx-disabled-elt="find button">
         {s.durations.length > 0 && <fieldset class="card choices"><legend>Длительность</legend>{s.durations.map(d => <label><input type="radio" name="end" value={'h' + d.hours} required /><span>{d.label}, до {d.end}</span></label>)}</fieldset>}
         {s.ends.length > 0 && <details class="card" open={!s.durations.length}><summary class="link">Или точное время окончания</summary><div class="choices">{s.ends.map(e => <label><input type="radio" name="end" value={e.value} required /><span>до {e.label}</span></label>)}</div></details>}
@@ -147,7 +163,7 @@ export function TasksPage(p: { ctx: Ctx, lists: m.Lists, notices: Notice[], stal
   const { hub } = p.lists, tasks = m.deliveries(p.lists)
   return <Page ctx={p.ctx} title="Мои заказы" live>
     <h1>Мои заказы</h1>
-    {p.stale > 0 && <p class="flash bad" role="alert">Нет связи с Лентой. Список на {time(p.stale)}, действия недоступны</p>}
+    {p.stale > 0 && <p class="flash bad" data-load-error role="alert">Нет связи с Лентой. Список на {time(p.stale)}, действия недоступны</p>}
     {p.notices.map(n => <a class="flash" role="status" href={n.url}><strong>{n.title}</strong><br />{n.body}</a>)}
     {tasks.map(t => t.rework
       ? <article class="card"><a class="row" href={`/rework/${t.rework.kind}/${t.rework.id}`}><div><strong>{t.rework.kind === 'return' ? 'Забрать возврат' : 'Довоз'} № {m.shortNumber(t.rework.id)}</strong> <b class="state ok">{reworkState(t.rework.state)}</b></div></a></article>
@@ -159,7 +175,6 @@ export function TasksPage(p: { ctx: Ctx, lists: m.Lists, notices: Notice[], stal
     {!tasks.length && (p.offShift ? <section class="empty"><h2>Смена не начата</h2><p>Выберите время, и заказы появятся здесь</p><a class="button" href="/shift">Выйти на смену</a></section>
       : <section class="empty"><h2>Заказов на доставку пока нет</h2><p>{p.ctx.write ? 'Список обновляется сам, пока экран открыт' : 'Лента прислала пустой список. Если смена не начата, начните её в штатном приложении'}</p></section>)}
     {tasks.some(t => t.orders.some(o => o.state === 'RETURNING')) && hub && <section class="card"><h2>Вернитесь в магазин</h2><p>{hub.name}</p><Address place={hub} /></section>}
-    <a class="button secondary" href="/tasks">Обновить</a>
     <p class="geo" data-geo></p>
   </Page>
 }
@@ -339,12 +354,16 @@ export function ReworkPage(p: { ctx: Ctx, r: m.Rework }) {
   </Page>
 }
 
-export function StatisticsPage(p: { ctx: Ctx, start: string, end: string, shifts: { id: string, open: string, close: string }[], selected: string, sections: { title: string, fields: { name: string, value: string, description: string }[] }[] | null, error: string }) {
-  return <Page ctx={p.ctx} title="Итоги смен"><h1>Итоги смен</h1>
-    <form class="card dates" method="get" action="/statistics"><label>С<input type="date" name="start" value={p.start} required /></label><label>По<input type="date" name="end" value={p.end} required /></label><button>Показать</button></form>
-    {p.shifts.map(s => <section class="card"><a class="cardhead" aria-current={s.id === p.selected ? 'true' : undefined} href={`/statistics?start=${p.start}&end=${p.end}&shift=${encodeURIComponent(s.id)}`}><strong>{s.open.slice(0, 16)}</strong><span>до {m.clock(s.close)}</span></a>
-      {s.id === p.selected && p.error && <p class="flash bad" role="alert">Показатели не загрузились: {p.error}</p>}
+export function StatisticsPage(p: { ctx: Ctx, start: string, end: string, shifts: { id: string, open: string, close: string }[], selected: string, deliveries: { time: string, number: string }[], sections: { title: string, fields: { name: string, value: string, description: string }[] }[] | null, error: string }) {
+  return <Page ctx={p.ctx} title="Прошлые смены" back={p.selected ? `/shift/past?start=${p.start}&end=${p.end}` : undefined}>
+    <h1>Смена</h1><ShiftTabs past />
+    <form class="card dates" method="get" action="/shift/past"><label>С<input type="date" name="start" value={p.start} required /></label><label>По<input type="date" name="end" value={p.end} required /></label><button>Показать</button></form>
+    {p.shifts.map(s => <section class="card"><a class="cardhead" aria-current={s.id === p.selected ? 'true' : undefined} href={`/shift/past?start=${p.start}&end=${p.end}&shift=${encodeURIComponent(s.id)}`}><strong>{s.open.slice(0, 16)}</strong><span>до {m.clock(s.close)}</span></a>
+      {s.id === p.selected && p.error && <p class="flash bad" data-load-error role="alert">Показатели не загрузились: {p.error}</p>}
       {s.id === p.selected && p.sections?.map(x => <><h2>{x.title}</h2><dl>{x.fields.map(f => <><dt>{f.name}{f.description && <small><br />{f.description}</small>}</dt><dd>{f.value}</dd></>)}</dl></>)}</section>)}
+    <h2>Вручённые заказы</h2>
+    <small>Только вручения через Pick&amp;Go за выбранный период в пределах последних 30 дней. Время московское.</small>
+    {p.deliveries.length ? <dl class="card">{p.deliveries.map(d => <><dt>{d.time}</dt><dd>№ {m.shortNumber(d.number)}</dd></>)}</dl> : <p class="card">В журнале нет вручений за этот период</p>}
     {!p.shifts.length && <section class="empty"><h2>Смен за этот период нет</h2></section>}
   </Page>
 }

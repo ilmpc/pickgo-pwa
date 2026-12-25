@@ -148,7 +148,7 @@ export function stop(o: Order): string {
   if (o.state === 'UNKNOWN') return 'Статус заказа не распознан. Продолжите в штатном приложении'
   if (CLOSED.includes(o.state) || o.state === 'RETURNING') return ''
   if (o.paid === false || (o.paid === null && o.needToPay)) return 'Доставка приостановлена: заказ не оплачен. Клиентская служба уже решает вопрос'
-  if (o.paid === null && o.needToPay === null) return 'Лента не прислала статус оплаты. Обновите заказ'
+  if (o.paid === null && o.needToPay === null) return 'Лента не прислала статус оплаты. Потяните экран вниз, чтобы проверить заказ'
   return ''
 }
 
