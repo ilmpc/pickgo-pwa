@@ -449,3 +449,114 @@ test('короткий номер в интерфейсе и push, полный 
     expect(n.body).not.toContain(number)
   }
 })
+
+describe('общая выдача', () => {
+  const row = { key: 'CELL_TYPE_NORMAL/2/14', count: '2', total: '2' }
+  const path = A + '/pickup/row'
+  async function setup() {
+    const d = demoState('orders')
+    await startShift(demoCall(d), { end: '23:59' })
+    const [a, b] = d.tasks[0]!.orders
+    a!.cells.forEach(c => { c.codes = null })
+    b!.state = 'READY'
+    b!.cells[0]!.type = 'CELL_TYPE_NORMAL'
+    b!.cells.push({ ...b!.cells[0]!, type: 'CELL_TYPE_CHILLED', rack: 5 })
+    const calls: string[] = []
+    const hook = { write: async (p: any) => demoCall(d)('extractCellPackages', p), offline: false }
+    const r = rig({ write: true, fetch: async (x, p) => {
+      calls.push(x)
+      if (x === 'authTokenGet') return { token: 'T' }
+      if (x === 'extractCellPackages') return hook.write(p)
+      if (hook.offline) throw Error('offline')
+      return demoCall(d)(x, p)
+    } })
+    const page = await r.get('/tasks/501/pickup')
+    calls.length = 0
+    const post = async (body = row) => (await r.req('POST', path, body)).json() as Promise<any>
+    return { d, r, page, post, hook, calls }
+  }
+
+  test('сначала зона, затем ячейка, учёт остатков после обновления', async () => {
+    const { r, page, post } = await setup()
+    const parts = ['Сухое', '1-2', 'Заказ № 1843', '2-14', 'Заказ № 1842', 'Холод', '5-2', 'Заморозка', '7-3']
+    let pos = -1
+    for (const part of parts) {
+      pos = page.indexOf(part, pos + 1)
+      expect(pos).toBeGreaterThan(-1)
+    }
+    await post()
+    const updated = await r.get(B + '/pickup')
+    expect(updated).toContain('изъято 2 из 3')
+    expect(updated).toContain('изъято 0 из 4')
+    expect(updated).toContain('Забрано')
+  })
+
+  test('два нажатия во время медленной записи, соседняя строка проходит сразу', async () => {
+    const { hook, calls, post } = await setup()
+    const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>(), write = hook.write
+    hook.write = async p => {
+      if (p.cell.rack_number === 2) { started.resolve(); await finish.promise }
+      return write(p)
+    }
+    const first = post()
+    await started.promise
+    expect(calls.sort()).toEqual(['extractCellPackages', 'getCell', 'orderDeliveryTaskList'])
+    const second = post()
+    expect(await post({ key: 'CELL_TYPE_FROZEN/7/3', count: '1', total: '1' })).toEqual({ left: 0 })
+    finish.resolve()
+    expect(await Promise.all([first, second, post()])).toEqual([{ left: 0 }, { left: 0 }, { left: 0 }])
+    expect(calls.filter(x => x === 'extractCellPackages')).toHaveLength(2)
+  })
+
+  test('явный отказ оставляет остаток и разрешает повтор', async () => {
+    const { post, hook } = await setup(), write = hook.write
+    hook.write = async () => ({ error: { message: 'Отказ' } })
+    expect(await post()).toMatchObject({ left: 2, message: 'Не забрано. Отказ' })
+    hook.write = write
+    expect(await post()).toEqual({ left: 0 })
+  })
+
+  test('потерянный ответ подтверждается чтением, без второй записи', async () => {
+    const { post, hook, calls } = await setup(), write = hook.write
+    hook.write = async p => { await write(p); throw Error('offline') }
+    expect(await post()).toEqual({ left: 0 })
+    expect(calls.slice(-2)).toEqual(['extractCellPackages', 'getCell'])
+    expect(calls.filter(x => x === 'extractCellPackages')).toHaveLength(1)
+  })
+
+  test('проверка без отправки и защита ячеек с обязательным QR', async () => {
+    const { r, d, calls, post } = await setup()
+    expect(await (await r.req('POST', path, { ...row, check: '1' })).json()).toMatchObject({ left: 2 })
+    d.tasks[0]!.orders[0]!.cells[0]!.codes = ['201', '202']
+    expect(await post()).toHaveProperty('message')
+    expect(calls).not.toContain('extractCellPackages')
+  })
+
+  test('обрыв после записи, сверка без повтора даже при недоступности чтения', async () => {
+    const { post, calls, hook, r } = await setup(), write = hook.write
+    hook.write = async p => { await write(p); hook.offline = true; throw Error('offline') }
+    expect(await post()).toEqual({ unknown: true })
+    expect(calls.at(-1)).toBe('getCell')
+    hook.offline = false
+    expect(await (await r.req('POST', path, { ...row, check: '1' })).json()).toEqual({ left: 0 })
+    expect(await post()).toEqual({ left: 0 })
+    expect(calls.filter(x => x === 'extractCellPackages')).toHaveLength(1)
+  })
+
+  test('единый список включает одиночный заказ в пути и заказы на выдаче', async () => {
+    const { d, r } = await setup()
+    d.tasks[3]!.showAt = 0
+    d.tasks[3]!.orders[0]!.state = 'DELIVERING'
+    const page = await r.get('/tasks')
+    expect(page).not.toContain('tab=way')
+    expect(page).toContain(A)
+    expect(page).toContain(B)
+    expect(page).toContain('/tasks/504/orders/1844')
+    expect(page.indexOf('/tasks/504/orders/1844')).toBeLessThan(page.indexOf(A))
+    const { ready } = await new Courier(demoCall(d), false).lists()
+    const t = ready[0]!
+    const merged = m.deliveries({ ready: [t], way: [{ ...t, orders: t.orders.slice(1) }], hub: null })
+    expect(merged).toHaveLength(1)
+    expect(merged[0]!.orders).toHaveLength(2)
+  })
+})

@@ -23,6 +23,7 @@ export function createApp(store: Store, push: Push, cfg: Config) {
   const flashes = new Map<string, Flash>()
   const branches = new Map<string, { tasks: boolean, at: number }>()
   const lastLists = new Map<string, { lists: m.Lists, at: number }>()
+  const pending = new Map<string, Promise<RowResult>>()
   const locks = new Map<string, Promise<unknown>>()
 
   /** Один запрос на сессию одновременно: двойное нажатие увидит уже новый статус. */
@@ -105,7 +106,14 @@ export function createApp(store: Store, push: Push, cfg: Config) {
 
   app.use('*', async (c, next) => {
     if (c.req.method !== 'GET' && c.req.header('origin') !== cfg.origin) return c.text('Forbidden', 403)
+    if (c.req.method === 'POST' && c.req.path.endsWith('/pickup/row')) {
+      // Строки не меняют сессию. Под общей блокировкой только вход.
+      c.set('s', await lock(ME, enter))
+      return next()
+    }
     return lock(ME, async () => {
+      // Переход статуса и старые формы не обгоняют начатое изъятие.
+      if (c.req.method === 'POST') await Promise.allSettled(pending.values())
       const s = await enter()
       s.seen = Date.now()
       c.set('s', s)
@@ -208,7 +216,6 @@ export function createApp(store: Store, push: Push, cfg: Config) {
   app.get('/tasks', async c => {
     const s = c.var.s
     s.last = ''
-    const way = c.req.query('tab') === 'way'
     let lists: m.Lists, notices: Notice[] = [], stale = 0
     try {
       lists = await (await courier(s)).lists()
@@ -223,7 +230,7 @@ export function createApp(store: Store, push: Push, cfg: Config) {
     }
     // Смена нужна только чтобы объяснить пустой список.
     const shift = canWrite(s) && !stale && !lists.ready.length && !lists.way.length ? await getShift(call(s)).catch(() => null) : null
-    return html(c, <v.TasksPage ctx={ctx(s, '/tasks')} lists={lists} way={way} notices={notices} stale={stale} offShift={shift ? !shift.active : false} />)
+    return html(c, <v.TasksPage ctx={ctx(s, '/tasks')} lists={lists} notices={notices} stale={stale} offShift={shift ? !shift.active : false} />)
   })
 
   app.get('/tasks/:t', async c => {
@@ -233,7 +240,7 @@ export function createApp(store: Store, push: Push, cfg: Config) {
   })
   /** Ячейки нужны только на погрузке. null — список не получен. */
   async function cellsFor(cr: Courier, orders: m.Order[]) {
-    const ids = orders.filter(o => cr.tasks ? ['LOADING', 'EXTRACTING_STARTED'].includes(o.state) : o.state === 'READY').map(o => o.id)
+    const ids = orders.filter(o => m.pickingUp(o, cr.tasks)).map(o => o.id)
     try { return await cr.cells(ids) } catch (e) { if (e instanceof RpcError && e.kind === 'rpc') return null; throw e }
   }
   const left = (cells: Map<string, m.Cell[]> | null, id: string) => (cells?.get(id) || []).reduce((n, x) => n + x.left, 0)
@@ -285,6 +292,7 @@ export function createApp(store: Store, push: Push, cfg: Config) {
     if (a === 'depart' || a === 'extracted') {
       const cells = await cellsFor(cr, [o])
       if (left(cells, o.id)) return go(c, url + '/pickup', { bad: true, text: 'В ячейках остались пакеты этого заказа' })
+      if (!cells && a === 'extracted') return go(c, url, { bad: true, text: 'Не удалось проверить ячейки. Обновите заказ' })
       if (!cells && a === 'depart' && !form.bags) return go(c, url, { bad: true, text: 'Ячейки не загрузились. Подтвердите, что все пакеты у вас' })
     }
     if (a === 'depart' && o.b2b && !form.docs) return go(c, url, { bad: true, text: 'Подтвердите, что взяли документы' })
@@ -296,20 +304,63 @@ export function createApp(store: Store, push: Push, cfg: Config) {
     if (a === 'deliver') {
       if (fresh && !m.CLOSED.includes(fresh.state)) return go(c, url, fresh.state === 'WAITING_CLIENT' ? { bad: true, text: 'Лента пока не подтвердила вручение' } : { text: 'Вручение подтверждено. Верните остальное сборщику' })
       const more = l.task?.orders.some(x => x.id !== o.id && !m.CLOSED.includes(x.state))
-      return go(c, more ? '/tasks/' + enc(o.taskId) : '/tasks?tab=way', { text: `Заказ № ${m.shortNumber(o.number)} вручён` })
+      return go(c, more ? '/tasks/' + enc(o.taskId) : '/tasks', { text: `Заказ № ${m.shortNumber(o.number)} вручён` })
     }
     return go(c, url, { text: DONE[a] })
   }
 
   // ---- Выдача из ячеек ----
-  app.get(O + '/pickup', async c => {
-    const { cr, o, url } = await load(c)
-    const [cells, packages] = await Promise.all([cr.cells([o.id]), cr.packages(o.id).catch(e => { if (e instanceof RpcError && e.kind === 'rpc') return 0; throw e })])
-    return html(c, <v.PickupPage ctx={ctx(c.var.s, '/tasks')} o={o} url={url} tasks={cr.tasks} cells={cells.get(o.id) || []} packages={packages} />)
+  async function pickup(c: C) {
+    const cr = await courier(c.var.s), task = await cr.task(c.req.param('t')!)
+    const orders = task.orders.filter(o => m.pickingUp(o, cr.tasks))
+    const [cells, packages] = await Promise.all([
+      cr.cells(orders.map(o => o.id)),
+      Promise.all(orders.map(o => cr.packages(o.id).catch(e => { if (e instanceof RpcError && e.kind === 'rpc') return 0; throw e }))),
+    ])
+    const groups = orders.map((o, i) => ({ o, cells: cells.get(o.id) || [], packages: packages[i]! }))
+    return html(c, <v.PickupPage ctx={ctx(c.var.s, '/tasks')} task={task} groups={groups} tasks={cr.tasks} />)
+  }
+  app.get('/tasks/:t/pickup', pickup)
+  app.get(O + '/pickup', pickup)
+
+  type RowResult = { left?: number, message?: string, unknown?: boolean }
+  app.post(O + '/pickup/row', async c => {
+    const s = c.var.s, t = c.req.param('t')!, id = c.req.param('o')!, f = await c.req.parseBody()
+    const key = String(f.key), count = Number(f.count)
+    const row = JSON.stringify([id, key])
+    const running = pending.get(row)
+    if (running) return c.json(await running)
+    async function extract(): Promise<RowResult> {
+      const cr = await courier(s)
+      const read = async () => (await cr.cells([id])).get(id)?.find(x => m.cellKey(x) === key)
+      const [task, cell] = await Promise.all([cr.task(t, true), read()])
+      const o = task.orders.find(x => x.id === id)
+      if (!o || !m.pickingUp(o, cr.tasks) || m.stop(o)) return { message: 'Заказ недоступен. Обновите рейс' }
+      if (!cell || cell.codes.length || cell.total !== Number(f.total)) return { message: 'Ячейка изменилась. Обновите рейс' }
+      // Отправляем только весь текущий остаток. Повтор старой формы ничего не добавит.
+      if (f.check || !cell.left || count !== cell.left || !Number.isSafeInteger(count)) {
+        return { left: cell.left, message: cell.left ? 'Остались пакеты. Проверьте ячейку' : undefined }
+      }
+      const bad = await command(s, 'order ' + id, 'cell', () => cr.extractCount(id, cell, count))
+      if (!bad) return { left: 0 }
+      // Даже при потере ответа запись могла пройти. Не повторяем её автоматически.
+      const current = await read()
+      if (!current || current.total !== cell.total) return { unknown: true }
+      return { left: current.left, message: current.left ? 'Не забрано. ' + bad.text : undefined }
+    }
+    const job = extract().catch(async (e): Promise<RowResult> => {
+      if (e instanceof RpcError && e.kind === 'auth') {
+        const current = store.byId(ME)
+        if (current?.token === s.token) { current.dead = true; store.save(current) }
+      }
+      return { unknown: true }
+    })
+    pending.set(row, job)
+    try { return c.json(await job) } finally { pending.delete(row) }
   })
   app.post(O + '/pickup', async c => {
     const { cr, o, url } = await load(c), f = await c.req.parseBody(), back = url + '/pickup', s = c.var.s
-    const ready = cr.tasks ? ['LOADING', 'EXTRACTING_STARTED'].includes(o.state) : o.state === 'READY'
+    const ready = m.pickingUp(o, cr.tasks)
     if (!ready || m.stop(o)) return go(c, url, { bad: true, text: m.stop(o) || 'Сейчас заказ нельзя изымать' })
     const cells = (await cr.cells([o.id])).get(o.id) || []
     if (f.code !== undefined) {

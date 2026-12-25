@@ -18,20 +18,20 @@ export class Courier {
     return new Courier(call, s.useCourierOrderTasks === true)
   }
 
-  async lists(): Promise<m.Lists> {
+  async lists(readyOnly = false): Promise<m.Lists> {
     const get = (t: string, b: string) => this.tasks
       ? this.call('courierTasksList', { category: 'COURIER_LIST_CATEGORY_' + t })
       : this.call('orderDeliveryTaskList', { filter: b, showRedelivery: true })
-    const [ready, way] = await Promise.all([get('READY_FOR_DELIVERING', 'readyForDelivery'), get('DELIVERING', 'delivering')])
+    const [ready, way] = await Promise.all([get('READY_FOR_DELIVERING', 'readyForDelivery'), readyOnly ? { tasks: [] as any[], nextHubInfo: null } : get('DELIVERING', 'delivering')])
     if (!Array.isArray(ready.tasks) || !Array.isArray(way.tasks)) throw new RpcError('bad', 'Лента прислала неполный список заказов')
     // В orderDeliveryTaskList id бывает 0 сразу у нескольких заказов.
     const parse = (t: any) => this.tasks ? m.task(t) : m.task({ ...t, orders: m.arr(t.orders).map(legacyOrder) })
     return { ready: ready.tasks.map(parse), way: way.tasks.map(parse), hub: m.hub(ready.nextHubInfo) || m.hub(way.nextHubInfo) }
   }
 
-  async task(id: string): Promise<m.Task> {
+  async task(id: string, readyOnly = false): Promise<m.Task> {
     if (this.tasks) return m.task((await this.call('getCourierTask', { taskId: id })).task)
-    const { ready, way } = await this.lists()
+    const { ready, way } = await this.lists(readyOnly)
     const found = [...ready, ...way].filter(t => t.id === id && !t.rework)
     if (!found.length) throw new RpcError('rpc', 'Рейса больше нет в ваших заказах')
     // Один рейс может попасть в обе вкладки разными заказами.

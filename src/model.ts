@@ -131,7 +131,7 @@ export function rework(kind: ReworkKind, v: any): Rework {
 
 export function cells(v: any): Cell[] {
   return arr(obj(v).cellTypes).flatMap(t => arr(t.cells).map((c: any) => {
-    const codes = arr(c.packageCodes).map(String), taken = arr(obj(c.extracted).package_codes).map(String)
+    const codes = arr(c.packageCodes).map(String), taken = arr(obj(c.extracted).packageCodes ?? obj(c.extracted).package_codes).map(String)
     const total = Number(c.packageCount ?? codes.length) || 0
     const gone = Math.max(Number(obj(c.extracted).count) || 0, taken.length)
     return { type: str(t.type), rack: Number(c.rackNumber), number: Number(c.number), codes, taken, total, left: Math.max(0, total - gone), lost: Number(obj(c.lost).count) || 0 }
@@ -169,3 +169,21 @@ export function allowed(o: Order, tasks: boolean): Action[] {
   }
 }
 export const REWORK_NEXT: Partial<Record<State, State>> = { ACCEPTED: 'DELIVERING', DELIVERING: 'WAITING_CLIENT', WAITING_CLIENT: 'FINISHED' }
+
+export const cellKey = (c: Cell) => [c.type, c.rack, c.number].join('/')
+export const pickingUp = (o: Order, tasks: boolean) => tasks ? ['LOADING', 'EXTRACTING_STARTED'].includes(o.state) : o.state === 'READY'
+
+export const deliveryRank = (s: State) => CLOSED.includes(s) ? 2 : isWaiting(s) ? 1 : 0
+
+// Две категории Ленты могут содержать разные части одного рейса.
+export function deliveries(lists: Lists): Task[] {
+  const routes = new Map<string, Task>()
+  for (const t of [...lists.way, ...lists.ready]) {
+    const key = t.rework ? t.rework.kind + '/' + t.rework.id : 'task/' + t.id
+    const route = routes.get(key) ?? { ...t, orders: [] as Order[] }
+    for (const o of t.orders) if (!route.orders.some(x => x.id === o.id)) route.orders.push(o)
+    routes.set(key, route)
+  }
+  const priority = (t: Task) => t.rework ? Number(CLOSED.includes(t.rework.state)) * 2 : Math.min(2, ...t.orders.map(o => deliveryRank(o.state)))
+  return [...routes.values()].sort((a, b) => priority(a) - priority(b))
+}

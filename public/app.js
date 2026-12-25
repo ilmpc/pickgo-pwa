@@ -179,3 +179,70 @@ if ('serviceWorker' in navigator) {
 }
 document.cookie = 'tz=' + Intl.DateTimeFormat().resolvedOptions().timeZone + '; path=/; max-age=31536000; samesite=lax'
 ready(); locate()
+
+// Изъятие меняет только одну строку. При обрыве повторяем только чтение.
+async function extractRow(row, check = false) {
+  const button = $('[data-extract]', row), message = $('[data-result]', row)
+  if (!button || button.disabled) return
+  const d = row.dataset
+  row.setAttribute('aria-busy', 'true')
+  button.disabled = true
+  button.textContent = check ? 'Проверка…' : 'Отправка…'
+  message.textContent = ''
+  let result
+  try {
+    const body = new URLSearchParams({ key: button.dataset.key, count: d.left, total: d.total })
+    if (check) body.set('check', '1')
+    const response = await fetch(button.dataset.extract, { method: 'POST', body, signal: AbortSignal.timeout(30000) })
+    if (response.ok) result = await response.json()
+  } catch { /* Состояние выясним отдельным запросом. */ }
+  row.removeAttribute('aria-busy')
+  if (!row.isConnected) return
+  if (!result || result.unknown) {
+    button.disabled = false
+    button.dataset.check = '1'
+    if (!check && !result && navigator.onLine) return extractRow(row, true)
+    button.textContent = 'Проверить'
+    message.textContent = 'Нет подтверждения. Сначала проверьте остаток.'
+    return
+  }
+  delete button.dataset.check
+  message.textContent = result.message || ''
+  if (result.left == null) {
+    button.textContent = 'Обновить'
+    button.disabled = false
+    button.onclick = e => { e.preventDefault(); location.reload() }
+    return
+  }
+  d.left = String(result.left)
+  $('[data-progress]', row).textContent = (d.total - result.left) + ' из ' + d.total
+  button.disabled = result.left === 0
+  button.textContent = result.left ? 'Повторить' : 'Забрано'
+  if (!result.left) {
+    button.classList.add('ok')
+    button.removeAttribute('aria-label')
+  }
+  const summary = [...document.querySelectorAll('[data-summary]')].find(x => x.dataset.summary === d.order)
+  const left = [...document.querySelectorAll('[data-cell]')].filter(x => x.dataset.order === d.order)
+    .reduce((n, x) => n + Number(x.dataset.left), 0)
+  $('[data-count]', summary).textContent = 'изъято ' + (summary.dataset.total - left) + ' из ' + summary.dataset.total
+  const finish = $('[data-finish]', summary)
+  if (finish) finish.hidden = left > 0
+}
+document.addEventListener('click', e => {
+  const row = e.target.closest('[data-cell]')
+  if (row && !e.target.closest('form,a')) extractRow(row, !!$('[data-check]', row))
+})
+document.addEventListener('submit', e => {
+  if (!e.target.matches('[data-row-form]')) return
+  e.preventDefault()
+  const row = e.target.closest('[data-cell]')
+  extractRow(row, !!$('[data-check]', row))
+})
+document.addEventListener('htmx:configRequest', e => {
+  if (e.target.id !== 'code') return
+  const code = e.target.elements.code.value.trim()
+  const matches = [...document.querySelectorAll('[data-code]')].filter(x => x.dataset.code === code)
+  if (matches.length === 1) e.detail.path = matches[0].dataset.action
+  else { e.preventDefault(); resumeScan = false; toast('Проверьте код пакета и заказ') }
+})

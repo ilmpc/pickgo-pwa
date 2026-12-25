@@ -12,7 +12,7 @@ const STATE: Record<m.State, string> = {
   DELIVERING: 'В пути', WAITING_CLIENT: 'У клиента', DELIVERED: 'Вручён', RETURNING: 'Вернуть в магазин', RETURNED: 'Ждёт приёма возврата', RETURN_GOODS: 'Возврат принят', FINISHED: 'Завершён', CANCELED: 'Отменён', UNKNOWN: 'Статус неизвестен',
 }
 const reworkState = (s: m.State) => s === 'ACCEPTED' ? 'Назначено' : STATE[s]
-const CELL: Record<string, string> = { CELL_TYPE_NORMAL: 'Обычная', CELL_TYPE_CHILLED: 'Холодильник', CELL_TYPE_FROZEN: 'Морозильник', CELL_TYPE_LARGE: 'Крупное' }
+const CELL: Record<string, string> = { CELL_TYPE_NORMAL: 'Сухое', CELL_TYPE_CHILLED: 'Холод', CELL_TYPE_FROZEN: 'Заморозка', CELL_TYPE_LARGE: 'Крупное' }
 const time = (ms: number) => new Date(ms).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Moscow' })
 const plural = (n: number, one: string, few: string, many: string) => `${n} ${n % 10 === 1 && n % 100 !== 11 ? one : n % 10 > 1 && n % 10 < 5 && (n % 100 < 10 || n % 100 > 20) ? few : many}`
 const taskUrl = (id: string) => '/tasks/' + encodeURIComponent(id)
@@ -143,23 +143,23 @@ function taskTitle(t: m.Task) {
   ) || 'Рейс'
 }
 
-export function TasksPage(p: { ctx: Ctx, lists: m.Lists, way: boolean, notices: Notice[], stale: number, offShift: boolean }) {
-  const { ready, way, hub } = p.lists, tasks = p.way ? way : ready
+export function TasksPage(p: { ctx: Ctx, lists: m.Lists, notices: Notice[], stale: number, offShift: boolean }) {
+  const { hub } = p.lists, tasks = m.deliveries(p.lists)
   return <Page ctx={p.ctx} title="Мои заказы" live>
     <h1>Мои заказы</h1>
     {p.stale > 0 && <p class="flash bad" role="alert">Нет связи с Лентой. Список на {time(p.stale)}, действия недоступны</p>}
     {p.notices.map(n => <a class="flash" role="status" href={n.url}><strong>{n.title}</strong><br />{n.body}</a>)}
-    <div class="tabs"><a href="/tasks" aria-current={!p.way ? 'page' : undefined}>Доставить {ready.length || ''}</a><a href="/tasks?tab=way" aria-current={p.way ? 'page' : undefined}>В пути {way.length || ''}</a></div>
     {tasks.map(t => t.rework
       ? <article class="card"><a class="row" href={`/rework/${t.rework.kind}/${t.rework.id}`}><div><strong>{t.rework.kind === 'return' ? 'Забрать возврат' : 'Довоз'} № {m.shortNumber(t.rework.id)}</strong> <b class="state ok">{reworkState(t.rework.state)}</b></div></a></article>
       : <article class="card">
         {t.orders.length > 1 && <a class="cardhead" href={taskUrl(t.id)}><strong>{taskTitle(t)}</strong><span>{plural(t.orders.length, 'заказ', 'заказа', 'заказов')} · открыть рейс</span></a>}
-        {t.orders.map((o, k) => <Stop o={o} n={t.orders.length > 1 ? k + 1 : undefined} />)}
+        {t.orders.toSorted((a, b) => m.deliveryRank(a.state) - m.deliveryRank(b.state)).map(o =>
+          <Stop o={o} n={t.orders.length > 1 ? t.orders.indexOf(o) + 1 : undefined} />)}
       </article>)}
     {!tasks.length && (p.offShift ? <section class="empty"><h2>Смена не начата</h2><p>Выберите время, и заказы появятся здесь</p><a class="button" href="/shift">Выйти на смену</a></section>
-      : <section class="empty"><h2>{p.way ? 'В пути заказов нет' : 'Заказов на доставку пока нет'}</h2><p>{p.way ? 'Здесь появятся заказы после выезда' : p.ctx.write ? 'Список обновляется сам, пока экран открыт' : 'Лента прислала пустой список. Если смена не начата, начните её в штатном приложении'}</p></section>)}
-    {p.way && way.some(t => t.orders.some(o => o.state === 'RETURNING')) && hub && <section class="card"><h2>Вернитесь в магазин</h2><p>{hub.name}</p><Address place={hub} /></section>}
-    <a class="button secondary" href={p.way ? '/tasks?tab=way' : '/tasks'}>Обновить</a>
+      : <section class="empty"><h2>Заказов на доставку пока нет</h2><p>{p.ctx.write ? 'Список обновляется сам, пока экран открыт' : 'Лента прислала пустой список. Если смена не начата, начните её в штатном приложении'}</p></section>)}
+    {tasks.some(t => t.orders.some(o => o.state === 'RETURNING')) && hub && <section class="card"><h2>Вернитесь в магазин</h2><p>{hub.name}</p><Address place={hub} /></section>}
+    <a class="button secondary" href="/tasks">Обновить</a>
     <p class="geo" data-geo></p>
   </Page>
 }
@@ -178,6 +178,7 @@ export function TaskPage(p: { ctx: Ctx, task: m.Task, tasks: boolean, cells: Map
   return <Page ctx={p.ctx} title={taskTitle(t)} back="/tasks" live>
     <h1>{taskTitle(t)}</h1>
     <p>Закрыто {t.orders.length - active.length} из {t.orders.length}{t.clientInterval ? ` · Клиенты ждут ${t.clientInterval}` : ''}{t.returnBy ? ` · Вернуться к ${t.returnBy}` : ''}</p>
+    {active.some(o => left(p.cells?.get(o.id))) && <a class="button" href={url + '/pickup'}>Изъять из ячеек</a>}
     {groups.filter(g => g[1].length).map(([title, list]) => <><h2>{title}</h2><article class="card">{list.map(o => <Stop o={o} n={t.orders.indexOf(o) + 1} />)}</article></>)}
     <footer>{can.length > 0 && !wait.length ? <Confirm id="go" open="Выехать к клиенту" title="Все заказы в машине?" text={`Клиенты увидят, что вы в пути. Заказов: ${can.length}`} yes="Да, выезжаю" action={url + '/depart'}>{docs > 0 && <Check name="docs">Взял документы с печатями, по 2 экземпляра. B2B-заказов: {docs}</Check>}{p.cells === null && <Bags />}</Confirm>
       : wait.length > 0 && active.some(o => m.isLoaded(o.state) || o.state === 'READY') ? <small>Выехать можно, когда погружены все заказы. Осталось: № {wait.map(o => m.shortNumber(o.number)).join(', № ')}</small> : null}
@@ -201,7 +202,7 @@ export function OrderPage(p: { ctx: Ctx, o: m.Order, task: m.Task | null, tasks:
   const hint: Partial<Record<m.State, string>> = {
     ACCEPTED: 'Заказ оформлен и ждёт сборщика', PICKING: 'Дождитесь, пока заказ соберут',
     READY: p.tasks ? 'Нажмите «Забрать заказ», когда начали забирать его со стеллажа или из зоны выдачи' : '',
-    RETURNING: 'Верните товары сборщику. До этого заказ остаётся на вкладке «В пути»', RETURNED: 'Сборщик проверяет товары. Заказ закроется после приёмки',
+    RETURNING: 'Верните товары сборщику. До этого заказ остаётся в списке заказов', RETURNED: 'Сборщик проверяет товары. Заказ закроется после приёмки',
   }
   const depart = (text: string, secondary = false) => <Confirm id="go" open={text} secondary={secondary} title="Заказ в машине?" text="Клиент увидит, что вы в пути" yes="Да, выезжаю" action={url + '/depart'} hidden={form}>{o.b2b && <Check name="docs">Взял документы с печатями, 2 экземпляра</Check>}{p.cells === null && <Bags />}</Confirm>
   const pickup = <a class="button" href={url + '/pickup'}>Изъять из ячеек: {plural(rest, 'пакет', 'пакета', 'пакетов')}</a>
@@ -237,24 +238,55 @@ export function OrderPage(p: { ctx: Ctx, o: m.Order, task: m.Task | null, tasks:
   </Page>
 }
 
-export function PickupPage(p: { ctx: Ctx, o: m.Order, url: string, tasks: boolean, cells: m.Cell[], packages: number }) {
-  const { o, cells } = p, rest = left(cells), total = cells.reduce((n, c) => n + c.total, 0), action = p.url + '/pickup'
-  const codes = cells.some(c => c.codes.length && c.left > 0)
-  return <Page ctx={p.ctx} title="Изъятие из ячеек" back={p.url}>
-    <h1>Изъятие из ячеек</h1><p>№ {m.shortNumber(o.number)} · {cells.length ? `изъято ${total - rest} из ${total}` : 'ячеек нет'}{p.packages > 0 && ` · в заказе ${plural(p.packages, 'пакет', 'пакета', 'пакетов')}`}</p>
-    {!cells.length && <p class="flash">Заказ не размещён в ячейках. Заберите его у сборщика</p>}
-    {codes && <section class="card stack"><h2>Код пакета</h2>
+type PickupGroup = { o: m.Order, cells: m.Cell[], packages: number }
+
+export function PickupPage(p: { ctx: Ctx, task: m.Task, groups: PickupGroup[], tasks: boolean }) {
+  const { groups, task } = p
+  const rows = groups.flatMap(({ o, cells }) => cells.map((c, index) => ({ o, c, index })))
+  rows.sort((a, b) => a.c.rack - b.c.rack || a.c.number - b.c.number)
+  const zones = [...new Set([...Object.keys(CELL), ...rows.map(x => x.c.type)])]
+  const scan = rows.find(({ c }) => c.codes.length && c.left)
+  const back = task.orders.length === 1 ? orderUrl(task.orders[0]!) : taskUrl(task.id)
+  return <Page ctx={p.ctx} title="Изъятие из ячеек" back={back}>
+    <h1>Изъятие из ячеек</h1>
+    {p.tasks && task.orders.filter(o => m.allowed(o, true).includes('take')).map(o =>
+      <Post action={orderUrl(o) + '/take'} text={'Забрать заказ № ' + m.shortNumber(o.number)} hidden={{ state: o.state }} />)}
+    {scan && <section class="card stack"><h2>Код пакета</h2>
       <div id="scan" data-scan hidden><video playsinline muted></video><button type="button" class="secondary" data-scan-stop>Выключить камеру</button></div>
       <button type="button" data-scan-start>Сканировать QR</button>
-      <form id="code" method="post" action={action} class="inline" hx-disabled-elt="find button"><label>Или код со стикера<input name="code" inputmode="text" autocomplete="off" required /></label><button>Добавить</button></form></section>}
-    {cells.length > 0 && <ul class="card cells">{cells.map((c, k) => { const same = { cell: String(k), key: `${c.type}/${c.rack}/${c.number}` }; return <li>
-      <div><strong>{c.rack}-{c.number}</strong><small>{CELL[c.type] || 'Ячейка'}</small></div>
-      <b aria-label={plural(c.left || c.total, 'пакет', 'пакета', 'пакетов')}>{c.left || c.total}</b>
-      {!c.left ? <span class="state ok" role="img" aria-label="Изъято">✓</span> : c.codes.length ? <span class="state wait">QR</span> : <Post action={action} text="+" label="Изъять" hidden={{ ...same, count: String(c.left) }} />}
-      {c.codes.length > 0 && <p class="codes">{c.codes.map(x => <span class={c.taken.includes(x) ? 'done' : ''}>{x}{c.taken.includes(x) ? ' ✓' : ''}</span>)}</p>}
-      {c.lost > 0 && <Post action={action} text={`Нашёл потерянные пакеты: ${c.lost}`} secondary hidden={{ ...same, found: '1' }} />}</li> })}</ul>}
-    <p><small>Не хватает пакета? Не отмечайте ячейку и позовите сборщика.</small></p>
-    <footer>{rest ? <button disabled>{'Готово, осталось ' + rest}</button> : p.tasks && cells.length && ['LOADING', 'EXTRACTING_STARTED'].includes(o.state) ? <Post action={p.url + '/extracted'} text="Готово" hidden={{ state: o.state }} /> : <a class="button" href={p.url}>Готово</a>}</footer>
+      <form id="code" method="post" action={orderUrl(scan.o) + '/pickup'} class="inline" hx-disabled-elt="find button"><label>Или код со стикера<input name="code" inputmode="text" autocomplete="off" required /></label><button>Добавить</button></form></section>}
+    {zones.map(type => {
+      const zone = rows.filter(x => x.c.type === type)
+      if (!zone.length) return null
+      return <><h2>{CELL[type] || type || 'Зона не указана'}</h2><ul class="card cells">{zone.map(({ o, c, index }) => {
+        const action = orderUrl(o) + '/pickup', key = m.cellKey(c)
+        return <li data-cell data-order={o.id} data-left={c.left} data-total={c.total}>
+          <div><strong>{c.rack}-{c.number}</strong><small>Заказ № {m.shortNumber(o.number)}</small></div>
+          <b data-progress>{c.total - c.left} из {c.total}</b>
+          {!c.left ? <span class="state ok">Забрано</span> : m.stop(o) ? <span class="state bad">Стоп</span> : c.codes.length ? <span class="state wait">QR</span> :
+            <form method="post" action={action} data-row-form hx-boost="false">
+              <input type="hidden" name="cell" value={index} /><input type="hidden" name="key" value={key} /><input type="hidden" name="count" value={c.left} />
+              <button data-extract={action + '/row'} data-key={key} aria-label={'Изъять из ячейки ' + c.rack + '-' + c.number + ', заказ ' + m.shortNumber(o.number)}>Забрать</button>
+            </form>}
+          <small data-result role="status"></small>
+          {c.codes.length > 0 && <p class="codes">{c.codes.map(x => <span data-code={x} data-action={action} class={c.taken.includes(x) ? 'done' : ''}>{x}{c.taken.includes(x) ? ' ✓' : ''}</span>)}</p>}
+          {c.lost > 0 && <Post action={action} text={`Нашёл потерянные пакеты: ${c.lost}`} secondary hidden={{ cell: String(index), key, found: '1' }} />}
+        </li>
+      })}</ul></>
+    })}
+    {rows.length > 0 && <p><small>Не хватает пакета? Не отмечайте ячейку и позовите сборщика.</small></p>}
+    {groups.map(({ o, cells, packages }) => {
+      const total = cells.reduce((n, c) => n + c.total, 0), rest = left(cells)
+      return <section class="card" data-summary={o.id} data-total={total}>
+        <a class="link" href={orderUrl(o)}>№ {m.shortNumber(o.number)}</a> · <span data-count>{cells.length ? `изъято ${total - rest} из ${total}` : 'ячеек нет'}</span>
+        {packages > 0 && <small> · в заказе {plural(packages, 'пакет', 'пакета', 'пакетов')}</small>}
+        {!cells.length && <p>Заказ не размещён в ячейках. Заберите его у сборщика</p>}
+        {m.stop(o) ? <p class="flash bad">{m.stop(o)}</p> : <div data-finish hidden={rest > 0}>
+          {p.tasks && cells.length ? <Post action={orderUrl(o) + '/extracted'} text={'Готово · № ' + m.shortNumber(o.number)} hidden={{ state: o.state }} /> : <a class="button secondary" href={orderUrl(o)}>К заказу</a>}
+        </div>}
+      </section>
+    })}
+    <a class="button" href={back}>{task.orders.length > 1 ? 'К рейсу' : 'Назад к заказу'}</a>
   </Page>
 }
 
