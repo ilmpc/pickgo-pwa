@@ -1,0 +1,181 @@
+'use strict'
+const $ = (q, root = document) => root.querySelector(q)
+const toastBox = () => $('#toast')
+let toastTimer
+function toast(text) {
+  const box = toastBox()
+  box.textContent = text; box.hidden = false
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => { box.hidden = true }, 4000)
+}
+const post = (url, body) => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) }).then(r => r.ok ? r.json() : Promise.reject(Error('HTTP ' + r.status)))
+
+// ---- Обновление открытого экрана ----
+const REFRESH = 20000
+let refreshedAt = Date.now()
+function refresh() {
+  const app = $('#app')
+  if (document.hidden || !app?.dataset.live || $('dialog[open]') || $('details[open]') || $('.htmx-request')) return
+  refreshedAt = Date.now()
+  htmx.ajax('GET', location.pathname + location.search, { target: '#app', select: '#app', swap: 'outerHTML show:none' })
+}
+setInterval(refresh, REFRESH)
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return stopScan()
+  if (Date.now() - refreshedAt > 3000) refresh()
+  locate()
+})
+
+// ---- Геопозиция: при открытии и возвращении на экран ----
+let here = null, geoText = '', locating = false, sentAt = 0
+const metres = (a, b) => {
+  const r = Math.PI / 180, x = (b.lon - a.lon) * r * Math.cos((a.lat + b.lat) / 2 * r), y = (b.lat - a.lat) * r
+  return Math.round(Math.hypot(x, y) * 6371000)
+}
+function showGeo() {
+  for (const el of document.querySelectorAll('[data-geo]')) if (geoText) el.textContent = geoText
+  const far = $('[data-far-lat]')
+  if (!far || !here) return
+  const d = metres(here, { lat: +far.dataset.farLat, lon: +far.dataset.farLon })
+  far.hidden = d <= +far.dataset.farMax + here.accuracy
+  far.textContent = `Вы далеко от ${far.dataset.farWho}: примерно ${d > 2000 ? (d / 1000).toFixed(1).replace('.', ',') + ' км' : d + ' м'}`
+}
+function locate() {
+  if (locating || !$('#app')?.dataset.session || !navigator.geolocation) return
+  locating = true
+  navigator.geolocation.getCurrentPosition(async ({ coords, timestamp }) => {
+    locating = false
+    here = { lat: coords.latitude, lon: coords.longitude, accuracy: coords.accuracy }
+    geoText = `Геопозиция на ${new Date(timestamp).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })}, точность ${Math.round(coords.accuracy)} м`
+    showGeo()
+    if (Date.now() - sentAt < 60000) return
+    sentAt = Date.now()
+    const { sent } = await post('/geo', { lat: here.lat, lon: here.lon, speed: coords.speed, direction: coords.heading }).catch(() => ({}))
+    if (!sent) { geoText += ', в Ленту не отправлена'; showGeo() }
+  }, () => { locating = false; geoText = 'Геопозиция недоступна. Разрешите её в настройках Safari'; showGeo() }, { enableHighAccuracy: true, timeout: 15000, maximumAge: 10000 })
+}
+
+// ---- Сканер QR ----
+let stream = null, scanLoop = 0
+function stopScan() {
+  clearTimeout(scanLoop)
+  stream?.getTracks().forEach(t => t.stop()); stream = null
+  const box = $('[data-scan]')
+  if (box) { box.hidden = true; $('[data-scan-start]').hidden = false }
+}
+const loadScript = src => new Promise((ok, fail) => { const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = fail; document.head.append(s) })
+async function startScan() {
+  const box = $('[data-scan]'), video = $('video', box)
+  try {
+    if (!window.jsQR) await loadScript('/jsqr.js')
+    const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } })
+    if (!box.isConnected) return s.getTracks().forEach(t => t.stop())
+    stream = s
+  } catch (e) { return toast(e?.name === 'NotAllowedError' ? 'Нет доступа к камере. Введите код вручную' : 'Камера не включилась. Введите код вручную') }
+  box.hidden = false; $('[data-scan-start]').hidden = true
+  video.srcObject = stream
+  await video.play().catch(() => {})
+  const canvas = document.createElement('canvas'), g = canvas.getContext('2d', { willReadFrequently: true })
+  const step = () => {
+    if (!stream) return
+    const w = video.videoWidth, h = video.videoHeight
+    if (w) {
+      const k = Math.min(1, 640 / Math.max(w, h))
+      canvas.width = w * k; canvas.height = h * k
+      g.drawImage(video, 0, 0, canvas.width, canvas.height)
+      const found = window.jsQR(g.getImageData(0, 0, canvas.width, canvas.height).data, canvas.width, canvas.height)
+      if (found?.data && found.data !== lastCode) {
+        lastCode = found.data
+        // Один код — одна отправка. Камера выключается до ответа.
+        resumeScan = true; stopScan(); navigator.vibrate?.(60)
+        const form = $('#code'); form.code.value = found.data; form.requestSubmit(); return
+      }
+    }
+    scanLoop = setTimeout(step, 150)
+  }
+  step()
+}
+let resumeScan = false, lastCode = ''
+
+// ---- Уведомления ----
+const b64 = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0))
+async function pushView() {
+  const box = $('[data-push]')
+  if (!box) return
+  const say = t => { $('[data-push-status]', box).textContent = t }
+  const show = (on, off) => { $('[data-push-on]', box).hidden = !on; $('[data-push-off]', box).hidden = !off; $('[data-push-test]', box).hidden = !off }
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+    show(false, false)
+    return say(/iPhone|iPad/.test(navigator.userAgent) ? 'Сначала добавьте приложение на экран «Домой»: «Поделиться» → «На экран Домой». Нужна iOS 16.4 или новее' : 'Этот браузер не умеет показывать уведомления')
+  }
+  if (Notification.permission === 'denied') { show(false, false); return say('Уведомления запрещены. Разрешите их в настройках телефона') }
+  const reg = await navigator.serviceWorker.ready, sub = await reg.pushManager.getSubscription()
+  // Подписка может принадлежать прежней сессии, поэтому каждый раз привязываем её к текущей.
+  if (sub) try { await post('/push', sub) } catch { show(true, false); return say('Подписка не сохранилась. Включите ещё раз') }
+  show(!sub, !!sub); say(sub ? 'Включены на этом телефоне' : 'Выключены')
+}
+async function pushOn() {
+  // На iOS разрешение можно запросить только сразу после нажатия.
+  if (await Notification.requestPermission() !== 'granted') return pushView()
+  const reg = await navigator.serviceWorker.ready
+  await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64($('[data-push]').dataset.push) })
+  await pushView()
+}
+async function pushOff() {
+  const sub = await (await navigator.serviceWorker.ready).pushManager.getSubscription()
+  if (sub) { await post('/push/off', { endpoint: sub.endpoint }).catch(() => {}); await sub.unsubscribe() }
+  await pushView()
+}
+
+// ---- Экран ----
+let photo = null
+function ready() {
+  showGeo(); pushView().catch(() => toast('Не удалось проверить уведомления'))
+  if (resumeScan) { resumeScan = false; if ($('[data-scan]') && !$('.flash.bad')) startScan() }
+}
+document.addEventListener('click', e => {
+  const t = e.target.closest('[data-dialog],[data-close],[data-copy],[data-scan-start],[data-scan-stop],[data-push-on],[data-push-off],[data-push-test],[data-share]')
+  if (!t) return
+  const d = t.dataset, failed = () => toast('Не получилось. Попробуйте ещё раз')
+  if (d.dialog) document.getElementById(d.dialog).showModal()
+  else if ('close' in d) t.closest('dialog').close()
+  else if ('copy' in d) navigator.clipboard.writeText(d.copy).then(() => toast('Адрес скопирован'), failed)
+  else if ('scanStart' in d) { lastCode = ''; startScan() }
+  else if ('scanStop' in d) stopScan()
+  else if ('pushOn' in d) pushOn().catch(failed)
+  else if ('pushOff' in d) pushOff().catch(failed)
+  else if ('pushTest' in d) post('/push/test').then(r => toast(r.sent ? 'Уведомление отправлено' : 'Push-служба не приняла уведомление')).catch(failed)
+  else if ('share' in d && photo) navigator.share({ files: [photo] }).catch(() => {})
+})
+document.addEventListener('change', e => {
+  if ('photo' in e.target.dataset && e.target.files[0]) {
+    photo = e.target.files[0]
+    const img = $('[data-preview]')
+    if (img.src) URL.revokeObjectURL(img.src)
+    img.src = URL.createObjectURL(photo); img.hidden = false
+    $('[data-share]').hidden = !navigator.canShare?.({ files: [photo] })
+  }
+})
+// ---- Новая версия: следующий переход загружает страницу целиком, со свежими стилями и скриптом ----
+let stale = false
+document.addEventListener('htmx:beforeOnLoad', e => {
+  const v = e.detail.xhr?.getResponseHeader('X-App')
+  if (v && v !== document.documentElement.dataset.v) stale = true
+})
+document.addEventListener('htmx:beforeRequest', e => {
+  if (!stale || e.detail.requestConfig.verb !== 'get') return
+  e.preventDefault(); location.assign(e.detail.pathInfo.finalRequestPath)
+})
+document.addEventListener('htmx:beforeSwap', () => { stopScan(); photo = null })
+document.addEventListener('htmx:afterSettle', ready)
+document.addEventListener('htmx:sendError', () => toast('Нет связи. Проверьте статус после восстановления'))
+document.addEventListener('htmx:timeout', () => toast('Ответа нет. Обновите экран и проверьте статус'))
+document.addEventListener('htmx:responseError', () => toast('Сервер вернул ошибку. Обновите экран'))
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js')
+  navigator.serviceWorker.addEventListener('message', e => {
+    if (e.data?.open) htmx.ajax('GET', e.data.open, { target: '#app', select: '#app', swap: 'outerHTML show:window:top' }).then(() => history.pushState({}, '', e.data.open))
+    else refresh()
+  })
+}
+document.cookie = 'tz=' + Intl.DateTimeFormat().resolvedOptions().timeZone + '; path=/; max-age=31536000; samesite=lax'
+ready(); locate()

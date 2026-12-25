@@ -1,0 +1,17 @@
+services:
+  pickgo:
+    image: localhost/pickgo-runtime:1
+    container_name: pickgo
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges]
+    volumes:
+      - ./data:/data
+      - ./bin:/app:ro
+    # ORIGIN, LOGIN, PASS и заголовки Ленты
+    env_file: .env
+    environment:
+      LENTA_API: https://picker.api.lenta.com/jrpc
+      # Разрешает менять заказы, начинать смену и передавать координаты.
+      LENTA_WRITE: "1"

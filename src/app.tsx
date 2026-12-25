@@ -1,0 +1,451 @@
+import { Hono, type Context } from 'hono'
+import { getCookie } from 'hono/cookie'
+import type { Store, Session } from './db'
+import { RpcError, liveCall, type Call, type LentaMeta } from './rpc'
+import { Courier, findStores, getShift, setStore, startShift, stopShift } from './courier'
+import * as m from './model'
+import { diff, snapshot, type Notice } from './watch'
+import { validSub, type Push } from './push'
+import * as v from './views'
+import { STATIC, VERSION } from './static'
+
+export type Config = { origin: string, api: string, write: boolean, login?: string, pass?: string, fetch?: typeof fetch, meta?: LentaMeta }
+const ME = 'me'
+type Env = { Variables: { s: Session } }
+type C = Context<Env>
+type Flash = { text: string, bad?: boolean }
+
+const enc = encodeURIComponent
+const orderUrl = (t: string, o: string) => `/tasks/${enc(t)}/orders/${enc(o)}`
+
+export function createApp(store: Store, push: Push, cfg: Config) {
+  const app = new Hono<Env>()
+  const flashes = new Map<string, Flash>()
+  const branches = new Map<string, { tasks: boolean, at: number }>()
+  const lastLists = new Map<string, { lists: m.Lists, at: number }>()
+  const locks = new Map<string, Promise<unknown>>()
+
+  /** Один запрос на сессию одновременно: двойное нажатие увидит уже новый статус. */
+  async function lock<T>(id: string, fn: () => Promise<T>): Promise<T> {
+    const run = (locks.get(id) || Promise.resolve()).then(fn, fn)
+    const tail = run.catch(() => {})
+    locks.set(id, tail)
+    try { return await run } finally { if (locks.get(id) === tail) locks.delete(id) }
+  }
+  /** Отказы Ленты видны в логе контейнера. Параметры не пишем: в них могут быть данные клиента. */
+  const logged = (call: Call): Call => async (method, params) => {
+    try { return await call(method, params) } catch (e) {
+      if (e instanceof RpcError) console.error('lenta', method, e.kind, e.message.slice(0, 200), e.trace)
+      throw e
+    }
+  }
+  const call = (s: Session): Call => logged(liveCall({ url: cfg.api, device: s.device, token: s.token, write: cfg.write, fetch: cfg.fetch, meta: cfg.meta }))
+  async function courier(s: Session): Promise<Courier> {
+    const known = branches.get(s.id)
+    if (known && Date.now() - known.at < 300e3) return new Courier(call(s), known.tasks)
+    const c = await Courier.open(call(s))
+    if (known && known.tasks !== c.tasks) { lastLists.delete(s.id); s.snapshot = null; s.last = '' }
+    branches.set(s.id, { tasks: c.tasks, at: Date.now() })
+    return c
+  }
+  const canWrite = (_s: Session) => cfg.write
+
+  const ctx = (s: Session | null, path = ''): v.Ctx => {
+    const flash = s && flashes.get(s.id)
+    if (s) flashes.delete(s.id)
+    return { write: !s || canWrite(s), flash: flash || null, path }
+  }
+  const html = (c: C, node: any, status: 200 | 404 = 200) => c.html('<!doctype html>' + node.toString(), status)
+  const go = (c: C, url: string, flash?: Flash) => {
+    if (flash && c.var.s) flashes.set(c.var.s.id, flash)
+    // После команды обычный 303 оставил бы в истории её адрес. Для GET, в том числе при возврате «назад», нужен сам документ.
+    if (c.req.method === 'GET' || !c.req.header('HX-Request')) return c.redirect(url, 303)
+    c.header('HX-Location', JSON.stringify({ path: url, target: '#app', select: '#app', swap: 'outerHTML show:window:top' }))
+    return c.body(null, 204)
+  }
+  /**
+   * Сессия одна на сервер, вход по LOGIN и PASS. Посторонних не пускает Caddy по сертификату.
+   * Вход не чаще раза в минуту, чтобы не заблокировать учётную запись. Вызывать под lock(ME).
+   */
+  let entered = 0, refusal: RpcError | null = null
+  const mayEnter = () => Date.now() - entered > 60e3
+  async function enter(): Promise<Session> {
+    const old = store.byId(ME)
+    if (old && !old.dead) return old
+    if (!cfg.login || !cfg.pass) throw new RpcError('bad', 'На сервере не заданы LOGIN и PASS')
+    if (!mayEnter()) throw refusal || new RpcError('auth', 'Лента закрыла сессию сразу после входа. Повторите через минуту')
+    entered = Date.now()
+    try {
+      const device = old?.device || crypto.randomUUID()
+      const { token } = await logged(liveCall({ url: cfg.api, device, write: false, fetch: cfg.fetch, meta: cfg.meta }))('authTokenGet', { username: cfg.login, password: cfg.pass })
+      if (typeof token !== 'string' || !token) throw new RpcError('bad', 'Лента не выдала сессию')
+      refusal = null
+      branches.delete(ME)
+      const s: Session = { last: '', snapshot: null, seen: Date.now(), ...old, id: ME, device, token, dead: false }
+      store.save(s)
+      return s
+    } catch (e) {
+      if (e instanceof RpcError) refusal = e
+      throw e
+    }
+  }
+
+  // ---- Общие правила ----
+  app.use('*', async (c, next) => {
+    await next()
+    if (!c.res.headers.has('Cache-Control')) c.header('Cache-Control', 'no-store')
+    c.header('Content-Security-Policy', "default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+    c.header('X-Content-Type-Options', 'nosniff')
+    c.header('X-App', VERSION)
+    c.header('Referrer-Policy', 'no-referrer')
+    c.header('Permissions-Policy', 'camera=(self), geolocation=(self), microphone=()')
+  })
+  app.get('/health', c => { store.db.query('SELECT 1').get(); return c.json({ ok: true }) })
+  for (const [name, file] of Object.entries(STATIC)) app.get('/' + name, () => new Response(Bun.file(file), { headers: { 'Cache-Control': 'no-cache' } }))
+
+  app.use('*', async (c, next) => {
+    if (c.req.method !== 'GET' && c.req.header('origin') !== cfg.origin) return c.text('Forbidden', 403)
+    return lock(ME, async () => {
+      const s = await enter()
+      s.seen = Date.now()
+      c.set('s', s)
+      await next()
+      store.save(s)
+    }) as any
+  })
+  app.onError((e, c) => {
+    const s = c.get('s') as Session | undefined
+    if (!(e instanceof RpcError)) { console.error(e instanceof Error ? e.stack : e); e = new RpcError('bad', 'Внутренняя ошибка приложения') }
+    const err = e as RpcError
+    if (err.kind === 'auth' && s) {
+      s.dead = true; store.save(s)
+      // Следующий запрос войдёт заново. Команды сами не повторяются.
+      if (c.req.method === 'GET' && mayEnter()) return c.redirect(c.req.path + new URL(c.req.url).search, 303)
+    }
+    return html(c as C, <v.Failure ctx={ctx(s || null, c.req.method === 'GET' ? c.req.path : '/tasks')} error={err} />)
+  })
+
+  /** Выполняет запись, пишет исход в журнал и превращает отказ в сообщение. true — сервер подтвердил. */
+  async function command(s: Session, subject: string, action: string, fn: () => Promise<unknown>): Promise<Flash | null> {
+    if (!canWrite(s)) return { bad: true, text: 'Приложение работает в режиме чтения. Выполните действие в штатном приложении' }
+    try {
+      await fn()
+      store.log(s.id, subject, action, 'ok')
+      return null
+    } catch (e) {
+      if (!(e instanceof RpcError)) { store.log(s.id, subject, action, 'error'); throw e }
+      store.log(s.id, subject, action, e.kind)
+      if (e.kind === 'auth') throw e
+      if (e.kind === 'network') return { bad: true, text: 'Связь прервалась после отправки. Ниже статус из Ленты. Проверьте его, прежде чем повторять' }
+      return { bad: true, text: e.message + (e.trace ? ` · обращение ${e.trace}` : '') }
+    }
+  }
+  const remember = (s: Session, o: m.Order) => {
+    if (s.snapshot) s.snapshot[`${o.taskId}/${o.id}`] = { state: o.state, held: !!m.stop(o) && o.state !== 'CANCELED', number: o.number, url: orderUrl(o.taskId, o.id) }
+  }
+
+  app.get('/', c => go(c, c.var.s.last || '/tasks'))
+
+  // ---- Смена ----
+  /** Часовой пояс телефона ставит app.js. */
+  const zone = (c: C) => {
+    const tz = getCookie(c, 'tz') || ''
+    try { new Intl.DateTimeFormat('ru', { timeZone: tz }); return tz } catch { return 'Europe/Moscow' }
+  }
+  app.get('/shift', async c => {
+    const s = c.var.s
+    if (!canWrite(s)) return html(c, <v.ShiftPage ctx={ctx(s, '/shift')} shift={null} />)
+    return html(c, <v.ShiftPage shift={await getShift(call(s), zone(c))} ctx={ctx(s, '/shift')} />)
+  })
+  app.post('/shift', async c => {
+    const s = c.var.s, f = await c.req.parseBody(), now = await getShift(call(s), zone(c))
+    if (now.active) return go(c, '/tasks', { text: 'Смена уже идёт' })
+    const picked = String(f.end || ''), lunch = now.lunches.find(l => l.value === f.lunch)
+    // Длительность пересчитывается здесь: форма могла пролежать открытой.
+    const end = picked.startsWith('h') ? now.durations.find(d => 'h' + d.hours === picked)?.end : now.ends.find(e => e.value === picked)?.value
+    const number = now.number ? '' : String(f.number || '').trim().toUpperCase()
+    const miss = now.unsupported || !now.courier && 'В профиле не роль курьера' || !now.isCar && !now.car && 'Лента не предлагает машину. Начните смену в штатном приложении'
+      || !end && 'Выберите длительность или время окончания' || !now.number && now.car?.needNumber && !number && 'Введите госномер' || now.lunches.length && !lunch && 'Выберите перерыв'
+    if (miss) return go(c, '/shift', { bad: true, text: miss })
+    let result: Awaited<ReturnType<typeof startShift>> | undefined
+    const bad = await command(s, 'shift', 'start', async () => {
+      result = await startShift(call(s), { transport: now.isCar ? '' : now.car!.name, number, end: end!, lunch: lunch?.value })
+    })
+    if (bad) return go(c, '/shift', bad)
+    if (!result!.active) return go(c, '/shift', { bad: true, text: result!.unsupported || result!.message || 'Лента не подтвердила начало смены' })
+    return go(c, '/tasks', { text: 'Смена началась' })
+  })
+
+  app.post('/shift/stop', async c => {
+    const s = c.var.s
+    if (!(await getShift(call(s))).active) return go(c, '/shift', { text: 'Смена уже закончена' })
+    let after: Awaited<ReturnType<typeof stopShift>> | undefined
+    const bad = await command(s, 'shift', 'stop', async () => { after = await stopShift(call(s)) })
+    if (bad) return go(c, '/shift', bad)
+    return go(c, '/shift', after!.active ? { bad: true, text: after!.message || 'Лента не закончила смену. Она всё ещё идёт' } : { text: 'Смена закончена' })
+  })
+
+  app.get('/shift/store', async c => {
+    const s = c.var.s
+    if (!canWrite(s)) return go(c, '/shift')
+    const now = await getShift(call(s)), q = String(c.req.query('q') || '').trim().slice(0, 40)
+    if (now.active || !now.stores.length) return go(c, '/shift', { bad: true, text: now.active ? 'Во время смены магазин не меняется' : 'Лента не прислала список магазинов' })
+    return html(c, <v.StorePage ctx={ctx(s, '/shift')} shift={now} q={q} found={findStores(now.stores, q)} />)
+  })
+  app.post('/shift/store', async c => {
+    const s = c.var.s, id = String((await c.req.parseBody()).id || ''), now = await getShift(call(s)), store = now.stores.find(x => x.id === id)
+    if (now.active) return go(c, '/shift', { bad: true, text: 'Во время смены магазин не меняется' })
+    if (!store) return go(c, '/shift/store', { bad: true, text: 'Такого магазина нет в списке Ленты' })
+    let after: Awaited<ReturnType<typeof setStore>> | undefined
+    const bad = await command(s, 'shift', 'store', async () => { after = await setStore(call(s), id) })
+    // Настройки и списки заказов могли относиться к прежнему магазину.
+    branches.delete(s.id); lastLists.delete(s.id); s.snapshot = null; s.last = ''
+    if (bad) return go(c, '/shift', bad)
+    return go(c, '/shift', after!.hubId === id ? { text: `Магазин: ${after!.hub || store.name}` } : { bad: true, text: 'Лента не подтвердила смену магазина. Проверьте, какой указан ниже' })
+  })
+
+  // ---- Заказы ----
+  app.get('/tasks', async c => {
+    const s = c.var.s
+    s.last = ''
+    const way = c.req.query('tab') === 'way'
+    let lists: m.Lists, notices: Notice[] = [], stale = 0
+    try {
+      lists = await (await courier(s)).lists()
+      const snap = snapshot(lists)
+      notices = diff(s.snapshot, snap)
+      s.snapshot = snap
+      lastLists.set(s.id, { lists, at: Date.now() })
+    } catch (e) {
+      const known = lastLists.get(s.id)
+      if (!(e instanceof RpcError) || e.kind !== 'network' || !known) throw e
+      lists = known.lists; stale = known.at
+    }
+    // Смена нужна только чтобы объяснить пустой список.
+    const shift = canWrite(s) && !stale && !lists.ready.length && !lists.way.length ? await getShift(call(s)).catch(() => null) : null
+    return html(c, <v.TasksPage ctx={ctx(s, '/tasks')} lists={lists} way={way} notices={notices} stale={stale} offShift={shift ? !shift.active : false} />)
+  })
+
+  app.get('/tasks/:t', async c => {
+    const s = c.var.s, cr = await courier(s), t = await cr.task(c.req.param('t'))
+    s.last = c.req.path
+    return html(c, <v.TaskPage ctx={ctx(s, '/tasks')} task={t} tasks={cr.tasks} cells={await cellsFor(cr, t.orders)} />)
+  })
+  /** Ячейки нужны только на погрузке. null — список не получен. */
+  async function cellsFor(cr: Courier, orders: m.Order[]) {
+    const ids = orders.filter(o => cr.tasks ? ['LOADING', 'EXTRACTING_STARTED'].includes(o.state) : o.state === 'READY').map(o => o.id)
+    try { return await cr.cells(ids) } catch (e) { if (e instanceof RpcError && e.kind === 'rpc') return null; throw e }
+  }
+  const left = (cells: Map<string, m.Cell[]> | null, id: string) => (cells?.get(id) || []).reduce((n, x) => n + x.left, 0)
+
+  app.post('/tasks/:t/depart', async c => {
+    const s = c.var.s, cr = await courier(s), t = await cr.task(c.req.param('t')), url = '/tasks/' + enc(t.id)
+    const active = t.orders.filter(o => !m.CLOSED.includes(o.state)), going = active.filter(o => m.allowed(o, cr.tasks).includes('depart'))
+    const cells = await cellsFor(cr, going), wait = active.filter(o => !going.includes(o) && !['DELIVERING', 'WAITING_CLIENT'].includes(o.state) || left(cells, o.id))
+    if (!going.length) return go(c, url, { text: 'Все погруженные заказы уже в пути' })
+    if (wait.length) return go(c, url, { bad: true, text: 'Ещё не погружены: № ' + wait.map(o => o.number).join(', № ') })
+    const { docs, bags } = await c.req.parseBody()
+    if (!cells && !bags) return go(c, url, { bad: true, text: 'Ячейки не загрузились. Подтвердите, что все пакеты у вас' })
+    if (going.some(o => o.b2b) && !docs) return go(c, url, { bad: true, text: 'Подтвердите, что взяли документы для B2B' })
+    let failed: string[] = []
+    const bad = await command(s, 'task ' + t.id, 'depart', async () => { failed = await cr.departAll(t) })
+    const fresh = await cr.task(t.id)
+    fresh.orders.forEach(o => remember(s, o))
+    // Часть заказов могла не уехать, даже если вызов прошёл без ошибки.
+    failed = [...new Set([...failed, ...fresh.orders.filter(o => going.some(g => g.id === o.id) && m.allowed(o, cr.tasks).includes('depart')).map(o => o.number)])]
+    return go(c, url, bad || (failed.length ? { bad: true, text: `Не удалось начать доставку: № ${failed.join(', № ')}. Нажмите «Выехать» ещё раз` } : { text: 'Вы начали доставку' }))
+  })
+
+  type Loaded = { cr: Courier, o: m.Order, task: m.Task | null, url: string, gone: boolean }
+  async function load(c: C): Promise<Loaded> {
+    const cr = await courier(c.var.s), t = c.req.param('t')!, id = c.req.param('o')!
+    const [o, task] = await Promise.all([cr.order(t, id), cr.task(t).catch(e => { if (e instanceof RpcError && e.kind === 'rpc') return null; throw e })])
+    // Признак оплаты приходит в краткой карточке рейса.
+    if (o.paid === null) o.paid = task?.orders.find(x => x.id === id)?.paid ?? null
+    const gone = !m.CLOSED.includes(o.state) && !task?.orders.some(x => x.id === id)
+    if (gone && c.req.method !== 'GET') throw new RpcError('bad', v.GONE)
+    return { cr, o, task, url: orderUrl(t, id), gone }
+  }
+  const O = '/tasks/:t/orders/:o'
+
+  app.get(O, async c => {
+    const { cr, o, task, url, gone } = await load(c)
+    c.var.s.last = gone ? '' : url
+    if (!gone) remember(c.var.s, o)
+    const cells = await cellsFor(cr, [o])
+    return html(c, <v.OrderPage ctx={ctx(c.var.s, '/tasks')} o={o} task={task} tasks={cr.tasks} cells={cells && (cells.get(o.id) || [])} gone={gone} />)
+  })
+
+  const DONE: Record<m.Action, string> = { take: 'Вы забираете заказ', extracted: 'Пакеты у вас', depart: 'Вы начали доставку', arrive: 'Клиент получит уведомление', deliver: 'Заказ вручён', handback: 'Ждём, пока сборщик примет возврат' }
+  /** Переход статуса: сверка с экраном, запись, повторное чтение. */
+  async function transition(c: C, a: m.Action, l: Loaded, form: Record<string, any>) {
+    const s = c.var.s, { cr, o, url } = l
+    if (form.state !== o.state) return go(c, url, { bad: true, text: 'Статус заказа уже изменился. Проверьте карточку' })
+    if (!m.allowed(o, cr.tasks).includes(a)) return go(c, url, { bad: true, text: m.stop(o) || 'Сейчас это действие недоступно' })
+    if (a === 'depart' || a === 'extracted') {
+      const cells = await cellsFor(cr, [o])
+      if (left(cells, o.id)) return go(c, url + '/pickup', { bad: true, text: 'В ячейках остались пакеты этого заказа' })
+      if (!cells && a === 'depart' && !form.bags) return go(c, url, { bad: true, text: 'Ячейки не загрузились. Подтвердите, что все пакеты у вас' })
+    }
+    if (a === 'depart' && o.b2b && !form.docs) return go(c, url, { bad: true, text: 'Подтвердите, что взяли документы' })
+    const bad = await command(s, 'order ' + o.id, a, () => cr.setState(o, a))
+    const fresh = await cr.order(o.taskId, o.id).catch(() => null)
+    if (fresh) remember(s, { ...fresh, paid: fresh.paid ?? o.paid })
+    if (bad) return go(c, url, bad)
+    if (a === 'take' && (await cellsFor(cr, fresh ? [fresh] : []))?.get(o.id)?.length) return go(c, url + '/pickup')
+    if (a === 'deliver') {
+      if (fresh && !m.CLOSED.includes(fresh.state)) return go(c, url, fresh.state === 'WAITING_CLIENT' ? { bad: true, text: 'Лента пока не подтвердила вручение' } : { text: 'Вручение подтверждено. Верните остальное сборщику' })
+      const more = l.task?.orders.some(x => x.id !== o.id && !m.CLOSED.includes(x.state))
+      return go(c, more ? '/tasks/' + enc(o.taskId) : '/tasks?tab=way', { text: `Заказ № ${o.number} вручён` })
+    }
+    return go(c, url, { text: DONE[a] })
+  }
+
+  // ---- Выдача из ячеек ----
+  app.get(O + '/pickup', async c => {
+    const { cr, o, url } = await load(c)
+    const [cells, packages] = await Promise.all([cr.cells([o.id]), cr.packages(o.id).catch(e => { if (e instanceof RpcError && e.kind === 'rpc') return 0; throw e })])
+    return html(c, <v.PickupPage ctx={ctx(c.var.s, '/tasks')} o={o} url={url} tasks={cr.tasks} cells={cells.get(o.id) || []} packages={packages} />)
+  })
+  app.post(O + '/pickup', async c => {
+    const { cr, o, url } = await load(c), f = await c.req.parseBody(), back = url + '/pickup', s = c.var.s
+    const ready = cr.tasks ? ['LOADING', 'EXTRACTING_STARTED'].includes(o.state) : o.state === 'READY'
+    if (!ready || m.stop(o)) return go(c, url, { bad: true, text: m.stop(o) || 'Сейчас заказ нельзя изымать' })
+    const cells = (await cr.cells([o.id])).get(o.id) || []
+    if (f.code !== undefined) {
+      const code = String(f.code).trim(), cell = cells.find(x => x.codes.includes(code))
+      if (!code) return go(c, back, { bad: true, text: 'Введите код со стикера' })
+      if (!cell) return go(c, back, { bad: true, text: 'Этого пакета нет в заказе. Оставьте его в ячейке' })
+      if (cell.taken.includes(code)) return go(c, back, { bad: true, text: 'Этот пакет уже отсканирован' })
+      return go(c, back, await command(s, 'order ' + o.id, 'package', () => cr.extractCode(o.id, cell, code)) || { text: `Пакет ${code} у вас` })
+    }
+    const cell = cells[Number(f.cell)], count = Number(f.count)
+    if (!cell || `${cell.type}/${cell.rack}/${cell.number}` !== f.key) return go(c, back, { bad: true, text: 'Состав ячеек изменился. Проверьте список' })
+    if (f.found) return go(c, back, await command(s, 'order ' + o.id, 'found', () => cr.found(o.id, cell)) || { text: 'Отметили найденные пакеты' })
+    if (cell.codes.length) return go(c, back, { bad: true, text: 'Для этой ячейки нужны коды пакетов' })
+    if (!Number.isInteger(count) || count < 1 || count > cell.left) return go(c, back, { bad: true, text: 'Проверьте количество пакетов' })
+    return go(c, back, await command(s, 'order ' + o.id, 'cell', () => cr.extractCount(o.id, cell, count)) || { text: `Изъято: ${count}` })
+  })
+
+  // ---- Вручение и отказ ----
+  app.get(O + '/handover', async c => {
+    const { cr, o, url } = await load(c)
+    if (!m.allowed(o, cr.tasks).includes('deliver')) return go(c, url)
+    return html(c, <v.HandoverPage ctx={ctx(c.var.s, '/tasks')} o={o} url={url} />)
+  })
+  app.post(O + '/handover', async c => {
+    const l = await load(c), f = await c.req.parseBody(), back = l.url + '/handover'
+    if (l.o.atDoor && !f.door) return go(c, back, { bad: true, text: 'Сфотографируйте все пакеты и отметьте это' })
+    if (l.o.b2b && !(f.copy && f.sign)) return go(c, back, { bad: true, text: 'Проверьте документы клиента' })
+    if (l.o.items.length && l.o.items.every(i => i.returned >= i.total)) return go(c, l.url + '/return', { bad: true, text: 'Клиент отказался от всех товаров. Оформите полный возврат' })
+    return transition(c, 'deliver', l, f)
+  })
+  app.get(O + '/return', async c => {
+    const { cr, o, url } = await load(c)
+    if (!m.allowed(o, cr.tasks).includes('deliver')) return go(c, url)
+    return html(c, <v.ReturnPage ctx={ctx(c.var.s, '/tasks')} o={o} url={url} />)
+  })
+  app.post(O + '/return', async c => {
+    const { cr, o, url } = await load(c), f = await c.req.parseBody(), s = c.var.s
+    if (!m.allowed(o, cr.tasks).includes('deliver')) return go(c, url, { bad: true, text: 'Сейчас состав менять нельзя' })
+    if (f.all) {
+      const bad = await command(s, 'order ' + o.id, 'return-all', () => cr.returnAll(o))
+      const fresh = await cr.order(o.taskId, o.id).catch(() => null)
+      if (fresh) remember(s, fresh)
+      return go(c, url, bad || { text: 'Полный возврат оформлен. Верните товары сборщику' })
+    }
+    const back = url + '/return', i = o.items.find(i => i.sku === f.sku), refused = Number(f.refused)
+    if (!i || !i.editable || String(i.returned) !== f.was) return go(c, back, { bad: true, text: 'Состав уже изменился. Проверьте список' })
+    // Весовую позицию можно вернуть только целиком: единица count для неё не подтверждена.
+    if (!Number.isInteger(refused) || refused < 0 || refused > i.total || i.unit === 'гр' && refused !== 0 && refused !== i.total) return go(c, back, { bad: true, text: 'Неверное количество' })
+    return go(c, back, await command(s, 'order ' + o.id, 'count', () => cr.setCount(o, i, i.total - refused)) || undefined)
+  })
+
+  app.post(O + '/:action', async c => {
+    const a = c.req.param('action')
+    if (!['take', 'extracted', 'depart', 'arrive', 'handback'].includes(a)) return c.notFound()
+    return transition(c, a as m.Action, await load(c), await c.req.parseBody())
+  })
+
+  // ---- Довоз и возврат ----
+  app.on(['GET', 'POST'], '/rework/:kind/:id', async c => {
+    const kind = c.req.param('kind') as m.ReworkKind, s = c.var.s
+    if (kind !== 'redelivery' && kind !== 'return') return c.notFound()
+    const cr = await courier(s), r = await cr.rework(kind, c.req.param('id')!)
+    if (c.req.method === 'GET') { s.last = c.req.path; return html(c, <v.ReworkPage ctx={ctx(s, '/tasks')} r={r} />) }
+    const f = await c.req.parseBody(), next = m.REWORK_NEXT[r.state]
+    if (f.state !== r.state || !next) return go(c, c.req.path, { bad: true, text: 'Статус поручения уже изменился' })
+    const bad = await command(s, `${kind} ${r.id}`, next, () => cr.setRework(r, next))
+    if (!bad && s.snapshot) s.snapshot[`${kind}/${r.id}`] = { state: next, held: false, number: r.id, url: c.req.path }
+    return go(c, !bad && next === 'FINISHED' ? '/tasks' : c.req.path, bad || (next === 'FINISHED' ? { text: kind === 'return' ? 'Товары у вас. Отвезите их в магазин' : 'Довоз завершён' } : undefined))
+  })
+
+  // ---- Статистика и профиль ----
+  const day = (ms: number) => new Date(ms).toLocaleDateString('sv-SE', { timeZone: 'Europe/Moscow' })
+  app.get('/statistics', async c => {
+    const ok = (d?: string) => d && /^\d{4}-\d\d-\d\d$/.test(d) ? d : ''
+    const end = ok(c.req.query('end')) || day(Date.now()), start = ok(c.req.query('start')) || day(Date.now() - 6 * 864e5)
+    const cr = await courier(c.var.s), id = c.req.query('shift')
+    const [shifts, sections] = await Promise.all([start <= end ? cr.shifts(start, end) : [], id ? cr.statistics(id).catch(e => { if (e instanceof RpcError && e.kind === 'rpc') return e.message; throw e }) : null])
+    return html(c, <v.StatisticsPage ctx={ctx(c.var.s, '/statistics')} start={start} end={end} shifts={shifts} selected={id || ''} sections={typeof sections === 'string' ? null : sections} error={typeof sections === 'string' ? sections : ''} />)
+  })
+  app.get('/profile', c => html(c, <v.ProfilePage ctx={ctx(c.var.s, '/profile')} pushKey={push.key} />))
+  // ---- Уведомления и координаты ----
+  app.post('/push', async c => {
+    const sub = await c.req.json().catch(() => null)
+    if (!validSub(sub)) return c.json({ error: 'Браузер прислал неизвестную подписку' }, 400)
+    store.subscribe(c.var.s.id, { endpoint: sub.endpoint, keys: { p256dh: sub.keys.p256dh, auth: sub.keys.auth } } as any)
+    return c.json({ ok: true })
+  })
+  app.post('/push/off', async c => {
+    const { endpoint } = await c.req.json().catch(() => ({}))
+    if (store.subs(c.var.s.id).some(x => x.endpoint === endpoint)) store.unsubscribe(endpoint)
+    return c.json({ ok: true })
+  })
+  app.post('/push/test', async c => {
+    const sent = await push.notify(c.var.s.id, [{ title: 'Pick&Go', body: 'Уведомления работают', url: '/tasks', tag: 'test' }])
+    return c.json({ sent })
+  })
+  app.post('/geo', async c => {
+    const p = await c.req.json().catch(() => ({})), n = (x: any) => Number.isFinite(x) ? x : 0
+    if (!(Math.abs(p.lat) <= 90 && Math.abs(p.lon) <= 180)) return c.json({ error: 'Нет координат' }, 400)
+    if (!canWrite(c.var.s)) return c.json({ sent: false })
+    try { await (await courier(c.var.s)).position({ lat: p.lat, lon: p.lon, speed: n(p.speed), direction: n(p.direction) }) } catch (e) { if (e instanceof RpcError) return c.json({ sent: false }); throw e }
+    return c.json({ sent: true })
+  })
+  app.notFound(c => html(c as C, <v.Failure ctx={ctx((c.get('s') as Session) || null)} error={new RpcError('bad', 'Такой страницы нет')} />, 404))
+
+  /** Фоновая сверка одной сессии: разница превращается в push. */
+  const pause = new Map<string, { until: number, step: number }>()
+  async function watch(id: string): Promise<number> {
+    return lock(id, async () => {
+      const s = store.byId(id)
+      // Через 12 часов без действий курьера опрос прекращается.
+      if (!s || s.dead || !store.subs(id).length || Date.now() - s.seen > 12 * 3600e3) return 0
+      let notices: Notice[]
+      try {
+        const snap = snapshot(await (await courier(s)).lists())
+        notices = diff(s.snapshot, snap)
+        s.snapshot = snap
+        pause.delete(id)
+      } catch (e) {
+        if (!(e instanceof RpcError)) throw e
+        if (e.kind === 'auth') {
+          s.dead = true; store.save(s)
+          try { await enter(); return 0 } catch (x) { if (!(x instanceof RpcError)) throw x }
+          notices = [{ title: 'Нет связи с Лентой', body: 'Войти заново не получилось, новые заказы не приходят', url: '/', tag: 'auth' }]
+        } else {
+          const step = Math.min((pause.get(id)?.step || 15e3) * 2, 600e3)
+          pause.set(id, { until: Date.now() + step, step })
+          return 0
+        }
+      }
+      store.save(s)
+      return push.notify(id, notices)
+    })
+  }
+  async function watchAll() {
+    await Promise.all(store.watched().filter(id => (pause.get(id)?.until || 0) <= Date.now()).map(id => watch(id).catch(e => console.error('watch', e?.message))))
+  }
+  return { app, watch, watchAll }
+}

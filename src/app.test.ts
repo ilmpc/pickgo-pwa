@@ -1,0 +1,393 @@
+import { expect, test, describe } from 'bun:test'
+import { Store, type Session } from './db'
+import { Push, validSub } from './push'
+import { createApp } from './app'
+import { demoCall, demoState, type Demo } from './fixture'
+import { Courier, findStores, startShift, shift } from './courier'
+import { liveCall, RpcError, type Call } from './rpc'
+import * as m from './model'
+import { mapUrl } from './views'
+import { diff, snapshot } from './watch'
+
+const ORIGIN = 'https://pwa.test'
+const SUB = { endpoint: 'https://web.push.apple.com/x', keys: { p256dh: 'a', auth: 'b' } }
+
+function rig(live: { write: boolean, fetch: (method: string, params: any, token: string | null) => any }) {
+  const store = new Store(':memory:'), sent: any[] = []
+  const push = new Push(store, ORIGIN, async (_s, body) => { sent.push(JSON.parse(body)) })
+  const http: any = async (_u: string, i: any) => {
+    const b = JSON.parse(i.body), r = await live.fetch(b.method, b.params, i.headers.SessionToken ?? null)
+    return r instanceof Response ? r : Response.json(r?.error ? r : { jsonrpc: '2.0', id: b.id, result: r })
+  }
+  const made = createApp(store, push, { origin: ORIGIN, api: 'https://api.test/jrpc', write: live.write, fetch: http, login: 'u', pass: 'p-secret' })
+  let cookie = ''
+  const req = async (method: string, path: string, body?: Record<string, string>, origin = ORIGIN) => {
+    const r = await made.app.request(path, { method, headers: { cookie, ...(method === 'GET' ? {} : { origin, 'content-type': 'application/x-www-form-urlencoded' }) }, body: body && new URLSearchParams(body).toString() })
+    const set = r.headers.get('set-cookie')
+    if (set) cookie = set.split(';')[0]!
+    return r
+  }
+  const get = async (p: string) => (await req('GET', p)).text()
+  /** Отправляет форму и открывает страницу, на которую она перевела. */
+  const act = async (p: string, body: Record<string, string> = {}) => { const r = await req('POST', p, body); expect(r.status).toBe(303); return get(r.headers.get('location')!) }
+  const session = () => store.byId((store.db.query('SELECT id FROM session').get() as any).id)!
+  const edit = (f: (s: Session) => void) => { const s = session(); f(s); store.save(s) }
+  return { ...made, store, sent, req, get, act, session, edit }
+}
+async function onShift(branch: Demo['branch'] = 'tasks') {
+  const d = demoState(branch)
+  const r = { ...rig({ write: true, fetch: (method, p) => method === 'authTokenGet' ? { token: 'T' } : demoCall(d)(method, p) }), demo: (f: (d: Demo) => void) => f(d) }
+  expect(await r.act('/shift', { end: 'h2', number: 'а123вс178' })).toContain('Смена началась')
+  r.demo(d => { d.tasks[0]!.orders[1]!.readyAt = 1 })
+  return r
+}
+const A = '/tasks/501/orders/1842', B = '/tasks/501/orders/1843'
+
+describe('рейс', () => {
+  test('ветка заданий: ячейки, групповой выезд, частичный отказ, фото у двери, возврат', async () => {
+    const r = await onShift()
+    expect(await r.act(A + '/take', { state: 'READY' })).toContain('Изъятие из ячеек')
+    expect(await r.act(A + '/depart', { state: 'LOADING' })).toContain('В ячейках остались пакеты')
+    expect(await r.act(A + '/pickup', { code: '999' })).toContain('Оставьте его в ячейке')
+    expect(await r.act(A + '/pickup', { code: '201' })).toContain('изъято 1 из 3')
+    expect(await r.act(A + '/pickup', { code: '201' })).toContain('уже отсканирован')
+    await r.act(A + '/pickup', { code: '202' }); await r.act(A + '/pickup', { code: '203' })
+    expect(await r.act(A + '/extracted', { state: 'LOADING' })).toContain('У меня')
+    expect(await r.act('/tasks/501/depart')).toContain('Ещё не погружены: № 1843')
+
+    await r.act(B + '/take', { state: 'READY' })
+    expect(await r.act(B + '/pickup', { cell: '0', key: 'CELL_TYPE_LARGE/1/2', count: '3' })).toContain('Проверьте количество')
+    await r.act(B + '/pickup', { cell: '0', key: 'CELL_TYPE_LARGE/1/2', count: '2' })
+    await r.act(B + '/extracted', { state: 'LOADING' })
+    expect(await r.act('/tasks/501/depart')).toContain('Вы начали доставку')
+
+    await r.act(A + '/arrive', { state: 'DELIVERING' })
+    expect(await r.act(A + '/return', { sku: '100', was: '0', refused: '1' })).toContain('Отказ 1 из 2')
+    expect(await r.act(A + '/return', { sku: '100', was: '0', refused: '2' })).toContain('Состав уже изменился')
+    expect(await r.act(A + '/return', { sku: '102', was: '0', refused: '300' })).toContain('Неверное количество')
+    expect(await r.act(A + '/handover', { state: 'WAITING_CLIENT' })).toContain('Верните')
+    expect(await r.get(B)).toContain('Я на месте') // второй адрес не закрылся
+    expect(await r.act(A + '/handback', { state: 'RETURNING' })).toContain('Ждёт приёма возврата')
+
+    await r.act(B + '/arrive', { state: 'DELIVERING' })
+    expect(await r.act(B + '/handover', { state: 'WAITING_CLIENT' })).toContain('Сфотографируйте все пакеты')
+    expect(await r.act(B + '/handover', { state: 'WAITING_CLIENT', door: '1' })).toContain('№ 1843 вручён')
+    expect(await r.act(B + '/handover', { state: 'WAITING_CLIENT', door: '1' })).toContain('Статус заказа уже изменился')
+    const log = r.store.db.query("SELECT COUNT(*) n FROM journal WHERE subject='order 1843' AND action='deliver'").get() as any
+    expect(log.n).toBe(1)
+  })
+
+  test('ветка заказов: другие кнопки и полный возврат', async () => {
+    const r = await onShift('orders'), P = '/tasks/501/orders/1842'
+    expect(await r.get(P)).not.toContain('Забрать заказ')
+    for (const code of ['201', '202', '203']) await r.act(P + '/pickup', { code })
+    await r.act(P + '/depart', { state: 'READY' })
+    expect(await r.get(P)).toContain('Иду от машины')
+    await r.act(P + '/arrive', { state: 'DELIVERING' })
+    expect(await r.act(P + '/return', { all: '1' })).toContain('Полный возврат оформлен')
+    expect(await r.get(P)).toContain('Ожидать приёма возврата')
+  })
+
+  test('неоплаченный и отменённый заказ блокируются', async () => {
+    const r = await onShift()
+    r.demo(d => { d.tasks[0]!.orders[0]!.paid = false; d.tasks[0]!.orders[1]!.state = 'CANCELED' })
+    expect(await r.act(A + '/take', { state: 'READY' })).toContain('Доставка приостановлена')
+    expect(await r.get(A)).not.toContain('/take"')
+    expect(await r.get(B)).toContain('Заказ отменён')
+  })
+
+  test('B2B: документы до выезда и при вручении', async () => {
+    const r = await onShift(), P = '/tasks/504/orders/1844'
+    r.demo(d => { d.tasks[3]!.showAt = 0 })
+    await r.act(P + '/take', { state: 'READY' })
+    expect(await r.act(P + '/depart', { state: 'LOADING' })).toContain('взяли документы')
+    await r.act(P + '/depart', { state: 'LOADING', docs: '1' })
+    await r.act(P + '/arrive', { state: 'DELIVERING' })
+    expect(await r.act(P + '/handover', { state: 'WAITING_CLIENT', copy: '1' })).toContain('Проверьте документы')
+    expect(await r.act(P + '/handover', { state: 'WAITING_CLIENT', copy: '1', sign: '1' })).toContain('№ 1844 вручён')
+  })
+
+  for (const branch of ['tasks', 'orders'] as const) test('довоз и возврат, ветка ' + branch, async () => {
+    const r = await onShift(branch)
+    for (const p of ['/rework/redelivery/71', '/rework/return/72']) {
+      await r.act(p, { state: 'ACCEPTED' })
+      expect(await r.act(p, { state: 'ACCEPTED' })).toContain('уже изменился')
+      expect(await r.act(p, { state: 'DELIVERING' })).toContain('У клиента')
+      await r.act(p, { state: 'WAITING_CLIENT' })
+    }
+    expect(await r.get('/tasks')).not.toContain('/rework/')
+  })
+
+  test('комментарии видны в списке и карточке, заметка сборщику скрыта', async () => {
+    for (const branch of ['tasks', 'orders'] as const) {
+      const r = await onShift(branch)
+      const pages = await Promise.all(['/tasks', '/tasks/501', A].map(r.get))
+      for (const page of pages) { expect(page).toContain('Подъезд со двора'); expect(page).toContain('Код домофона 15К'); expect(page).not.toContain('Бананы') }
+      expect(pages[2]!.indexOf('Код домофона')).toBeLessThan(pages[2]!.indexOf('Куда везти'))
+    }
+    expect(m.order({ id: 1, comment: ' Тест ', comments: { courierComment: 'Тест' } }, null, '1').comment).toBe('Тест')
+  })
+
+  for (const branch of ['tasks', 'orders'] as const) test('ячейки не загрузились: выезд только с подтверждением, ' + branch, async () => {
+    const d = demoState(branch); await startShift(demoCall(d), { end: '23:59' })
+    const r = rig({ write: true, fetch: (x, p) => x === 'authTokenGet' ? { token: 'T' } : x === 'getCell' ? { error: { message: 'сбой' } } : demoCall(d)(x, p) })
+    for (const o of d.tasks[0]!.orders) { o.state = branch === 'tasks' ? 'EXTRACTING_FINISHED' : 'READY'; o.cells = [] }
+    if (branch === 'tasks') for (const o of d.tasks[0]!.orders) o.state = 'LOADING'
+    const state = d.tasks[0]!.orders[0]!.state
+    expect(await r.get(A)).toContain('name="bags"'); expect(await r.get('/tasks/501')).toContain('name="bags"')
+    expect(await r.act(A + '/depart', { state })).toContain('Подтвердите, что все пакеты у вас')
+    expect(await r.act('/tasks/501/depart')).toContain('Подтвердите, что все пакеты у вас')
+    expect(d.tasks[0]!.orders.map(o => o.state)).toEqual([state, state])
+    await r.act(A + '/depart', { state, bags: '1' }); expect(d.tasks[0]!.orders[0]!.state).toBe('DELIVERING')
+    await r.act('/tasks/501/depart', { bags: '1', docs: '1' }); expect(d.tasks[0]!.orders[1]!.state).toBe('DELIVERING')
+  })
+
+  test('снятый с курьера заказ не принимает команды', async () => {
+    const d = demoState('orders'); await startShift(demoCall(d), { end: '23:59' })
+    let away = false; const writes: string[] = []
+    const r = rig({ write: true, fetch: async (x, p) => {
+      if (x === 'authTokenGet') return { token: 'T' }
+      if (['orderUpdate', 'orderReturnall', 'extractPackage'].includes(x)) writes.push(x)
+      const res: any = await demoCall(d)(x, p)
+      return away && x === 'orderDeliveryTaskList' ? { ...res, tasks: [] } : res
+    } })
+    expect(await r.get(A)).toContain('Изъять из ячеек')
+    away = true
+    const page = await r.get(A); expect(page).toContain('больше нет в вашем рейсе'); expect(page).not.toContain('Изъять из ячеек')
+    for (const [path, body] of [['/depart', { state: 'READY', bags: '1' }], ['/pickup', { code: '201' }], ['/return', { all: '1' }], ['/handover', {}]] as const) expect(await (await r.req('POST', A + path, body as any)).text()).toContain('больше нет в вашем рейсе')
+    expect(writes).toEqual([])
+  })
+
+  test('версия файлов есть в странице и в каждом ответе', async () => {
+    const r = await onShift(), res = await r.req('GET', '/tasks'), v = res.headers.get('x-app')!, page = await res.text()
+    expect(v).toMatch(/^[0-9a-f]{12}$/); expect(page).toContain(`data-v="${v}"`); expect(page).toContain('/app.css?v=' + v)
+    expect((await r.req('POST', '/shift/stop')).headers.get('x-app')).toBe(v)
+  })
+
+  test('одновременное двойное нажатие даёт одну запись', async () => {
+    const r = await onShift()
+    await Promise.all([r.req('POST', A + '/take', { state: 'READY' }), r.req('POST', A + '/take', { state: 'READY' })])
+    expect((r.store.db.query("SELECT COUNT(*) n FROM journal WHERE action='take'").get() as any).n).toBe(1)
+  })
+
+  test('экраны открываются, запрос с чужого сайта отклонён', async () => {
+    const r = await onShift()
+    for (const p of ['/tasks', '/tasks?tab=way', '/tasks/501', '/shift', '/statistics', '/statistics?shift=9001&start=2026-01-01&end=2026-01-07', '/profile']) expect((await r.req('GET', p)).status).toBe(200)
+    expect((await r.req('POST', A + '/take', { state: 'READY' }, 'https://evil.test')).status).toBe(403)
+  })
+})
+
+describe('контракт Ленты', () => {
+  const record = (tasks: boolean, result: any = {}) => { const calls: any[] = []; const call: Call = async (method, params) => { calls.push([method, params]); return result }; return { calls, c: new Courier(call, tasks) } }
+  const o = m.order({ id: 'X1', state: 'ORDER_COURIER_TASK_STATE_READY' }, null, 'T1'), n = m.order({ id: 15, statusInfo: { alias: 'ASSEMBLE_COMPLETE' } }, null, '7')
+
+  test('параметры записи в обеих ветках', async () => {
+    const t = record(true), b = record(false), item = { sku: '9', sampleId: 4 } as m.Item
+    await t.c.setState(o, 'take'); await t.c.setState(o, 'arrive'); await t.c.setCount(o, item, 3); await t.c.returnAll(o)
+    await b.c.setState(n, 'depart'); await b.c.setCount(n, item, 3); await b.c.returnAll(n)
+    expect(t.calls).toEqual([
+      ['updateCourierTaskOrderState', { taskId: 'T1', orderId: 'X1', state: 'ORDER_COURIER_TASK_STATE_LOADING', returnFullOrders: true }],
+      ['updateCourierTaskOrderState', { taskId: 'T1', orderId: 'X1', state: 'ORDER_COURIER_TASK_STATE_WAITING_CLIENT', returnFullOrders: false }],
+      ['courierTaskOrderUpdate', { taskId: 'T1', orderId: 'X1', item: { sku: '9', count: 3 } }],
+      ['courierTaskOrderReturnAll', { taskId: 'T1', orderId: 'X1' }],
+    ])
+    expect(b.calls).toEqual([
+      ['orderUpdate', { order: { id: '15', status: 'DELIVERING' } }],
+      ['orderUpdate', { order: { id: '15', items: [{ sku: '9', count: 3, sampleId: 4 }] } }],
+      ['orderReturnall', { orderId: '15' }],
+    ])
+  })
+  test('итоги: номер смены уходит списком, отказ не ломает экран', async () => {
+    const r = await onShift('orders'), url = '/statistics?start=2026-01-01&end=2026-01-07&shift=9001'
+    expect(await r.get(url)).toContain('Вручено заказов')
+    expect(await r.get('/tasks/501/orders/1842/pickup')).toContain('в заказе 3 пакета')
+    const bad = rig({ write: false, fetch: (x, p) => x === 'authTokenGet' ? { token: 'T' } : x === 'getWorkshiftStatistics' ? { error: { message: 'сбой' } } : demoCall(demoState('orders'))(x, p) })
+    const page = await bad.get(url)
+    expect(page).toContain('Показатели не загрузились'); expect(page).toContain('2026-01-01')
+  })
+  test('частичный выезд в ветке заказов не повторяет успешные', async () => {
+    const c = new Courier(async (_m, p: any) => { if (p.order.id === '2') throw new RpcError('rpc', 'нет'); return {} }, false)
+    const mk = (id: number) => m.order({ id, statusInfo: { alias: 'ASSEMBLE_COMPLETE' }, paymentInfo: { needToPay: false } }, null, '1')
+    expect(await c.departAll({ id: '1', orders: [mk(1), mk(2), mk(3)] } as any)).toEqual(['2'])
+  })
+  test('неизвестный статус, скрытый номер, длинный id, повтор SKU', () => {
+    expect(m.state('ORDER_COURIER_TASK_STATE_NEW_ONE')).toBe('UNKNOWN')
+    expect(m.allowed(m.order({ id: 1, state: 'x' }, null, '1'), true)).toEqual([])
+    expect(m.order({ id: 1, customerInfo: { phone: '+7 *** 12', cleanPhone: '+79990000012' } }, null, '1').client.phone).toBe('')
+    const tel = (customerInfo: any) => m.order({ id: 1, customerInfo }, null, '1').client.phone
+    expect([tel({ phone: '+7 (999) 000-00-12' }), tel({ phone: '79990000012#345' }), tel({ phone: '89990000012', phoneExtension: '12' })]).toEqual(['+79990000012', '+79990000012,345', '89990000012,12'])
+    expect(mapUrl({ address: 'Невский, 1', lat: 59.9, lon: 30.3 })).toEndWith('rtext=~59.9%2C30.3')
+    expect(mapUrl({ address: 'Невский, 1', lat: null, lon: null })).toEndWith('rtext=~' + encodeURIComponent('Невский, 1'))
+    expect(() => m.id(12345678901234567890)).toThrow()
+    expect(m.order({ id: 1, itemsList: [{ sku: 'a', count: 1 }, { sku: 'a', count: 2 }] }, null, '1').items.some(i => i.editable)).toBe(false)
+  })
+  test('шаги смены идут по одному и останавливаются на неподдержанном', async () => {
+    const d = demoState(), calls: any[] = [], base = demoCall(d)
+    const s = await startShift(async (x, p: any) => { calls.push(p.key); return base(x, p) }, { transport: '4', number: 'A1', end: '23:59' })
+    expect(calls).toEqual(['transport', 'transport_number', 'workshift_end', 'enable'])
+    expect(s.active).toBe(true)
+    expect(shift({ workshift: { resourceType: 'courier' }, step: { key: 'selfie', message: 'Нужно селфи' } }).unsupported).toBe('Нужно селфи')
+  })
+  test('длительность: от открытия, не позже закрытия; машина уже в профиле', () => {
+    const w = { resourceType: 'courier', transport: 'car', transportNumber: 'A1', workShiftPeriods: { 2: '2 часа', 6: '6 часов', 8: '8 часов', 12: 'Весь день' }, availableTransport: [{ name: '4', title: 'car', hasTransportNumber: true }], hubInfo: { openTime: '09:00:00', closeTime: '22:00:00', workshiftEndList: { '10:00': '10:00', '20:00': '20:00' } } }
+    const at = (t: string) => shift({ workshift: w }, Date.parse(`2026-12-25T${t}:00+03:00`))
+    expect(at('02:00').durations.map(d => d.end)).toEqual(['11:00', '15:00', '17:00', '21:00'])
+    expect(at('15:30').durations.map(d => d.end)).toEqual(['17:30', '21:30', '22:00'])
+    expect(at('15:30').ends.map(e => e.value)).toEqual(['20:00'])
+    expect(at('22:10').durations).toEqual([])
+    expect(at('15:30').isCar).toBe(true)
+  })
+  test('выбор магазина: поиск, запись ключа, запрет во время смены', async () => {
+    const calls: any[] = [], d = demoState(), r = rig({ write: true, fetch: (x, p) => { if (x === 'authTokenGet') return { token: 'T' }; if (p.key) calls.push([p.key, p.value]); return demoCall(d)(x, p) } })
+    expect(await r.get('/shift')).toContain('Выбрать другой')
+    expect(await r.get('/shift/store?q=250')).toContain('ТК2501')
+    expect(await r.act('/shift/store', { id: 'нет' })).toContain('нет в списке')
+    expect(calls).toEqual([])
+    expect(await r.act('/shift/store', { id: '6001' })).toContain('Магазин: ТК250')
+    expect(calls).toEqual([['tk', '6001']])
+    await r.act('/shift', { end: 'h2', number: 'а1' })
+    expect(await r.act('/shift/store', { id: '7' })).toContain('Во время смены')
+    expect(calls.filter(x => x[0] === 'tk')).toHaveLength(1)
+    const all = ['ТК1250', 'ТК2501', 'ТК250', 'ТК5'].map((name, i) => ({ id: String(i), name }))
+    for (const q of ['250', 'тк 250', '№250']) expect(findStores(all, q).map(x => x.name)).toEqual(['ТК250', 'ТК2501', 'ТК1250'])
+    const w = { workshift: { workShiftPeriods: { 2: '2 часа' }, hubInfo: { openTime: '09:00', closeTime: '22:00' } } }
+    expect(shift(w, Date.parse('2026-12-25T12:00:00Z'), 'Asia/Novosibirsk').durations[0]!.end).toBe('21:00')
+  })
+  test('досрочное окончание смены', async () => {
+    const sent: any[] = [], d = demoState(); let stuck = true
+    const r = rig({ write: true, fetch: (x, p) => { if (x === 'authTokenGet') return { token: 'T' }; if (p.key === 'enable') { sent.push(p.value); if (p.value === false && stuck) return demoCall(d)(x, {}) } return demoCall(d)(x, p) } })
+    expect(await r.get('/shift')).not.toContain('/shift/stop')
+    expect(await r.act('/shift/stop')).toContain('Смена уже закончена')
+    expect(sent).toEqual([])
+    await r.act('/shift', { end: 'h2', number: 'а1' })
+    expect(await r.get('/shift')).toContain('/shift/stop')
+    expect(await r.act('/shift/stop')).toContain('всё ещё идёт')
+    stuck = false
+    const page = await r.act('/shift/stop')
+    expect(page).toContain('Смена закончена'); expect(page).toContain('Начать смену')
+    expect(sent).toEqual(['true', false, false])
+  })
+  test('транспорт: HTML 403, ошибка RPC, обрыв, чужой метод, режим чтения', async () => {
+    const kind = async (res: () => any, method = 'orderGet', write = true) => liveCall({ url: 'x', device: 'd', write, fetch: (async () => res()) as any })(method).then(() => 'ok', e => e.kind)
+    expect(await kind(() => new Response('<html>', { status: 403 }))).toBe('blocked')
+    expect(await kind(() => Response.json({ error: { code: 1, message: 'x' } }))).toBe('rpc')
+    expect(await kind(() => { throw Error() })).toBe('network')
+    expect(await kind(() => Response.json({ result: {} }), 'pickerTasks')).toBe('bad')
+    expect(await kind(() => Response.json({ result: {} }), 'orderUpdate', false)).toBe('readonly')
+  })
+})
+
+describe('рабочее подключение', () => {
+  test('403 при входе не выдаётся за неверный пароль', async () => {
+    const r = rig({ write: false, fetch: () => new Response('<html>secret', { status: 403 }) })
+    const page = await r.get('/tasks')
+    expect(page).toContain('HTTP 403')
+    expect(page).not.toContain('<html>secret')
+    expect(r.store.db.query('SELECT * FROM session').all()).toHaveLength(0)
+  })
+  test('режим чтения показывает заказы и не отправляет записей', async () => {
+    const d = demoState(); await startShift(demoCall(d), { end: '23:59' })
+    const seen: string[] = []
+    const r = rig({ write: false, fetch: (method, p, token) => { seen.push(method); if (method === 'authTokenGet') return { token: 'T' }; expect(token).toBe('T'); return demoCall(d)(method, p) } })
+    expect(await r.get('/tasks')).toContain('1842')
+    expect(await r.act(A + '/take', { state: 'READY' })).toContain('режиме чтения')
+    await r.get('/shift')
+    expect(seen.some(x => /^update|Update|Start/.test(x))).toBe(false)
+    expect(JSON.stringify(r.session())).not.toContain('p-secret')
+  })
+  test('обрыв после записи: одна попытка, затем чтение', async () => {
+    const d = demoState(); await startShift(demoCall(d), { end: '23:59' })
+    let writes = 0
+    const r = rig({ write: true, fetch: async (method, p) => {
+      if (method === 'authTokenGet') return { token: 'T' }
+      const res = await demoCall(d)(method, p)
+      if (method === 'updateCourierTaskOrderState') { writes++; throw Error('обрыв') }
+      return res
+    } })
+    const page = await r.act(A + '/take', { state: 'READY' })
+    expect(page).toContain('Связь прервалась'); expect(page).toContain('Погрузка')
+    expect(writes).toBe(1)
+  })
+  test('потеря сессии останавливает работу, обрыв показывает прошлый список', async () => {
+    const d = demoState(); await startShift(demoCall(d), { end: '23:59' })
+    let mode = 'ok'
+    const r = rig({ write: true, fetch: (method, p) => { if (method === 'authTokenGet') return { token: 'T' }; if (mode === 'down') throw Error(); if (mode === 'auth') return new Response('', { status: 401 }); return demoCall(d)(method, p) } })
+    await r.get('/tasks')
+    mode = 'down'; expect(await r.get('/tasks')).toContain('Нет связи с Лентой')
+    mode = 'auth'; expect(await r.get('/tasks')).toContain('Лента не приняла вход')
+  })
+})
+
+describe('вход из env', () => {
+  test('вход один, истёкшая сессия обновляется сама, повторные входы ограничены', async () => {
+    const d = demoState(), realNow = Date.now; let logins = 0, valid = '', creds: any
+    const r = rig({ write: true, fetch: (x, p, token) => { if (x === 'authTokenGet') { creds = p; valid = 'T' + ++logins; return { token: valid } } return token === valid ? demoCall(d)(x, p) : new Response('', { status: 401 }) } })
+    await Promise.all([r.get('/tasks'), r.get('/shift')])
+    expect(logins).toBe(1); expect(creds).toEqual({ username: 'u', password: 'p-secret' })
+    const device = r.session().device; r.store.subscribe('me', SUB)
+    valid = 'другой'
+    expect(await r.get('/shift')).toContain('Лента не приняла вход'); expect(await r.get('/shift')).toContain('Повторите через минуту')
+    expect(logins).toBe(1)
+    try {
+      Date.now = () => realNow() + 61e3
+      expect(await r.get('/shift')).toContain('Выход на смену'); expect(logins).toBe(2)
+      expect(r.session().device).toBe(device); expect(r.store.subs('me')).toHaveLength(1)
+      valid = 'снова'; Date.now = () => realNow() + 130e3
+      const again = await r.req('GET', '/shift?x=1'); expect([again.status, again.headers.get('location')]).toEqual([303, '/shift?x=1'])
+      expect(await r.get('/shift')).toContain('Выход на смену'); expect(logins).toBe(3)
+      valid = 'фон'; Date.now = () => realNow() + 200e3
+      await r.watch('me'); expect(logins).toBe(4); expect(r.sent).toEqual([])
+    } finally { Date.now = realNow }
+  })
+  test('прежняя сессия и подписка сохраняются', () => {
+    const file = `/tmp/pickgo-${crypto.randomUUID()}.sqlite`, a = new Store(file)
+    a.save({ id: 'старая', token: 'T', device: 'D', dead: false, seen: 5, last: '', snapshot: null }); a.subscribe('старая', SUB); a.db.close()
+    const b = new Store(file)
+    expect(b.byId('me')).toMatchObject({ id: 'me', token: 'T', device: 'D' }); expect(b.subs('me')).toHaveLength(1); expect(b.byId('старая')).toBeNull()
+    b.db.close(); require('fs').rmSync(file)
+  })
+})
+
+describe('уведомления', () => {
+  test('событие магазина приходит один раз, своё действие не уведомляет', async () => {
+    const r = await onShift(), id = r.session().id
+    r.demo(d => { d.tasks[0]!.orders[1]!.readyAt = Date.now() + 1e6 })
+    r.store.subscribe(id, SUB); await r.get('/tasks')
+    await r.act(A + '/take', { state: 'READY' })
+    await r.watch(id); expect(r.sent).toEqual([])
+    r.demo(d => { d.tasks[0]!.orders[1]!.readyAt = 1; d.tasks[3]!.showAt = 0 })
+    await r.watch(id); await r.watch(id)
+    expect(r.sent.map(n => n.title)).toEqual(['Заказ собран', 'Новый заказ'])
+    expect(r.sent[0].url).toBe(B)
+    expect(JSON.stringify(r.sent)).not.toMatch(/Садовая|Игорь|\+7/)
+  })
+  test('отмена, приостановка, снятие и приём возврата', () => {
+    const s = (state: m.State, held = false) => ({ 'a/1': { state, held, number: '1', url: '/' } })
+    const t = (a: any, b: any) => diff(a, b).map(n => n.title)
+    expect(t(null, s('READY'))).toEqual([])
+    expect(t(s('DELIVERING'), s('CANCELED'))).toEqual(['Заказ отменён'])
+    expect(t(s('DELIVERING'), s('DELIVERING', true))).toEqual(['Доставка приостановлена'])
+    expect(t(s('DELIVERING'), {})).toEqual(['Заказ снят с вас'])
+    expect(t(s('RETURNED'), {})).toEqual(['Заказ с возвратом пропал из списка'])
+    expect(t(s('RETURNED'), s('FINISHED'))).toEqual(['Возврат принят'])
+    expect(t(s('DELIVERED'), {})).toEqual([])
+    expect(snapshot({ ready: [], way: [], hub: null })).toEqual({})
+  })
+  test('отозванная подписка удаляется, чужой адрес не принимается', async () => {
+    const store = new Store(':memory:'), push = new Push(store, ORIGIN, async () => { throw Object.assign(Error(), { statusCode: 410 }) })
+    store.subscribe('s', SUB)
+    expect(await push.notify('s', [{ title: '', body: '', url: '', tag: '' }])).toBe(0)
+    expect(store.subs('s')).toEqual([])
+    expect(validSub(SUB)).toBe(true)
+    for (const endpoint of ['http://web.push.apple.com/x', 'https://localhost/x', 'https://web.push.apple.com.evil.test/x']) expect(validSub({ ...SUB, endpoint })).toBe(false)
+  })
+  test('web-push шифрует и подписывает запрос под Bun', async () => {
+    const webpush = (await import('web-push')).default, { createECDH, randomBytes } = await import('node:crypto')
+    const e = createECDH('prime256v1'); e.generateKeys()
+    const auth = randomBytes(16), v = webpush.generateVAPIDKeys()
+    const d = webpush.generateRequestDetails({ endpoint: SUB.endpoint, keys: { p256dh: e.getPublicKey('base64url'), auth: auth.toString('base64url') } }, 'привет', { vapidDetails: { subject: ORIGIN, publicKey: v.publicKey, privateKey: v.privateKey } })
+    const ece = (await import('http_ece' as any)).default
+    expect(ece.decrypt(d.body, { version: 'aes128gcm', privateKey: e, authSecret: auth.toString('base64url') }).toString()).toBe('привет')
+    expect(d.headers.Authorization).toStartWith('vapid t=')
+  })
+})
