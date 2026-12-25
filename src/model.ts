@@ -9,7 +9,7 @@ export type Item = { sku: string, name: string, unit: 'шт' | 'гр', total: nu
 export type Order = {
   id: string, taskId: string, number: string, state: State
   paid: boolean | null, needToPay: boolean | null, payment: string, amount: string, b2b: boolean, company: string
-  address: string, lat: number | null, lon: number | null, comment: string, commentKnown: boolean
+  address: string, lat: number | null, lon: number | null, comment: string
   client: Person, picker: Person, from: string, to: string
   loadBy: string, departBy: string, arriveBy: string, deliverBy: string
   weight: string, quiet: boolean, atDoor: boolean, items: Item[], hub: Hub | null
@@ -96,7 +96,6 @@ export function order(full: any, compact: any, taskId: string): Order {
     paid: bool(compact.isPaid), needToPay: bool(pay.needToPay), payment: str(pay.paymentTitle), amount: str(full.totalPriceFact ?? full.totalPrice),
     b2b: !!(full.isB2b ?? compact.isB2b ?? pro.companyName), company: str(pro.companyName),
     address: str(full.deliveryAddress), lat: at.lat, lon: at.lon, comment: comments(full, compact),
-    commentKnown: [full, compact].some(x => 'comment' in x || 'courierComment' in obj(x.comments)),
     client: person(obj(full.customerInfo ?? compact.customerInfo)), picker: person(obj(full.pickerStaffInfo)),
     from: clock(time.deliveryFrom), to: clock(time.deliveryTo), loadBy: clock(time.beginLoadingTimePlan),
     departBy: clock(time.beginDeliveringTimePlan), arriveBy: clock(time.arrivalTimePlan), deliverBy: clock(time.deliveredTimePlan),

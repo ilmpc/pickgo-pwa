@@ -4,6 +4,7 @@ import type { Store, Session } from './db'
 import { RpcError, liveCall, type Call, type LentaMeta } from './rpc'
 import { Courier, findStores, getShift, setStore, startShift, stopShift } from './courier'
 import * as m from './model'
+import { CardCache } from './cards'
 import { diff, snapshot, type Notice } from './watch'
 import { validSub, type Push } from './push'
 import * as v from './views'
@@ -23,18 +24,16 @@ export function createApp(store: Store, push: Push, cfg: Config) {
   const flashes = new Map<string, Flash>()
   const branches = new Map<string, { tasks: boolean, at: number }>()
   const lastLists = new Map<string, { lists: m.Lists, at: number }>()
-  // Одна сессия. Сохраняем только наличие заметки, пока заказ в рейсе.
-  const commented = new Set<string>()
-  function trackComments(lists: m.Lists) {
-    const active = new Set<string>()
-    for (const t of [...lists.ready, ...lists.way]) for (const o of t.orders) {
-      const url = orderUrl(o.taskId, o.id)
-      active.add(url)
-      if (o.comment) commented.add(url)
-      else if (o.commentKnown) commented.delete(url)
-    }
-    for (const url of commented) if (!active.has(url)) commented.delete(url)
+  let listsExpiry: ReturnType<typeof setTimeout> | undefined
+  function retainLists(s: Session, cr: Courier, lists: m.Lists) {
+    cards.sync(cr, m.deliveries(lists))
+    lastLists.set(s.id, { lists, at: Date.now() })
+    clearTimeout(listsExpiry)
+    listsExpiry = setTimeout(() => lastLists.clear(), 300_000)
+    listsExpiry.unref()
   }
+  const cards = new CardCache()
+  const pages = new Map<string, Promise<Response>>()
   const pending = new Map<string, Promise<RowResult>>()
   const locks = new Map<string, Promise<unknown>>()
 
@@ -48,7 +47,7 @@ export function createApp(store: Store, push: Push, cfg: Config) {
   /** Отказы Ленты видны в логе контейнера. Параметры не пишем: в них могут быть данные клиента. */
   const logged = (call: Call): Call => async (method, params) => {
     try { return await call(method, params) } catch (e) {
-      if (e instanceof RpcError) console.error('lenta', method, e.kind, e.message.slice(0, 200), e.trace)
+      if (e instanceof RpcError) console.error('lenta', method, e.kind, ['orderGet', 'getCourierTaskOrder'].includes(method) ? '' : e.message.slice(0, 200), e.trace)
       throw e
     }
   }
@@ -57,7 +56,7 @@ export function createApp(store: Store, push: Push, cfg: Config) {
     const known = branches.get(s.id)
     if (known && Date.now() - known.at < 300e3) return new Courier(call(s), known.tasks)
     const c = await Courier.open(call(s))
-    if (known && known.tasks !== c.tasks) { lastLists.delete(s.id); commented.clear(); s.snapshot = null; s.last = '' }
+    if (known && known.tasks !== c.tasks) { lastLists.delete(s.id); cards.clear(); s.snapshot = null; s.last = '' }
     branches.set(s.id, { tasks: c.tasks, at: Date.now() })
     return c
   }
@@ -66,7 +65,7 @@ export function createApp(store: Store, push: Push, cfg: Config) {
   const ctx = (s: Session | null, path = ''): v.Ctx => {
     const flash = s && flashes.get(s.id)
     if (s) flashes.delete(s.id)
-    return { commented, write: !s || canWrite(s), flash: flash || null, path }
+    return { cards, write: !s || canWrite(s), flash: flash || null, path }
   }
   const html = (c: C, node: any, status: 200 | 404 = 200) => c.html('<!doctype html>' + node.toString(), status)
   const go = (c: C, url: string, flash?: Flash) => {
@@ -93,7 +92,7 @@ export function createApp(store: Store, push: Push, cfg: Config) {
       const { token } = await logged(liveCall({ url: cfg.api, device, write: false, fetch: cfg.fetch, meta: cfg.meta }))('authTokenGet', { username: cfg.login, password: cfg.pass })
       if (typeof token !== 'string' || !token) throw new RpcError('bad', 'Лента не выдала сессию')
       refusal = null
-      branches.delete(ME)
+      branches.delete(ME); cards.clear(); lastLists.clear()
       const s: Session = { last: '', snapshot: null, seen: Date.now(), ...old, id: ME, device, token, dead: false }
       store.save(s)
       return s
@@ -115,6 +114,19 @@ export function createApp(store: Store, push: Push, cfg: Config) {
   })
   app.get('/health', c => { store.db.query('SELECT 1').get(); return c.json({ ok: true }) })
   for (const [name, file] of Object.entries(STATIC)) app.get('/' + name, () => new Response(Bun.file(file), { headers: { 'Cache-Control': 'no-cache' } }))
+
+  // Одинаковые GET одной сессии объединяем до общей очереди. После POST
+  // следующий GET уже не должен присоединяться к прежнему чтению.
+  app.use('*', async (c, next) => {
+    if (c.req.method !== 'GET') pages.clear()
+    if (c.req.method !== 'GET' || !/^\/tasks(?:\/[^/]+(?:\/orders\/[^/]+)?)?$/.test(c.req.path)) return next()
+    const key = JSON.stringify([c.req.url, c.req.header('X-Order-Fresh')])
+    const running = pages.get(key)
+    if (running) return (await running).clone()
+    const page = next().then(() => c.res)
+    pages.set(key, page)
+    try { await page } finally { if (pages.get(key) === page) pages.delete(key) }
+  })
 
   app.use('*', async (c, next) => {
     if (c.req.method !== 'GET' && c.req.header('origin') !== cfg.origin) return c.text('Forbidden', 403)
@@ -158,6 +170,10 @@ export function createApp(store: Store, push: Push, cfg: Config) {
       if (e.kind === 'auth') throw e
       if (e.kind === 'network') return { bad: true, text: 'Связь прервалась после отправки. Ниже статус из Ленты. Проверьте его, прежде чем повторять' }
       return { bad: true, text: e.message + (e.trace ? ` · обращение ${e.trace}` : '') }
+    } finally {
+      // Даже при потере ответа запись могла пройти. Старый запрос в фоне
+      // не должен вернуть карточку в кеш после смены состояния.
+      cards.invalidate(subject)
     }
   }
   const remember = (s: Session, o: m.Order) => {
@@ -219,7 +235,7 @@ export function createApp(store: Store, push: Push, cfg: Config) {
     let after: Awaited<ReturnType<typeof setStore>> | undefined
     const bad = await command(s, 'shift', 'store', async () => { after = await setStore(call(s), id) })
     // Настройки и списки заказов могли относиться к прежнему магазину.
-    branches.delete(s.id); lastLists.delete(s.id); commented.clear(); s.snapshot = null; s.last = ''
+    branches.delete(s.id); lastLists.delete(s.id); cards.clear(); s.snapshot = null; s.last = ''
     if (bad) return go(c, '/shift', bad)
     return go(c, '/shift', after!.hubId === id ? { text: `Магазин: ${after!.hub || store.name}` } : { bad: true, text: 'Лента не подтвердила смену магазина. Проверьте, какой указан ниже' })
   })
@@ -230,15 +246,15 @@ export function createApp(store: Store, push: Push, cfg: Config) {
     s.last = ''
     let lists: m.Lists, notices: Notice[] = [], stale = 0
     try {
-      lists = await (await courier(s)).lists()
-      trackComments(lists)
+      const cr = await courier(s)
+      lists = await cr.lists()
+      retainLists(s, cr, lists)
       const snap = snapshot(lists)
       notices = diff(s.snapshot, snap)
       s.snapshot = snap
-      lastLists.set(s.id, { lists, at: Date.now() })
     } catch (e) {
       const known = lastLists.get(s.id)
-      if (!(e instanceof RpcError) || e.kind !== 'network' || !known) throw e
+      if (!(e instanceof RpcError) || e.kind !== 'network' || !known || Date.now() - known.at >= 300_000) throw e
       lists = known.lists; stale = known.at
     }
     // Смена нужна только чтобы объяснить пустой список.
@@ -248,6 +264,7 @@ export function createApp(store: Store, push: Push, cfg: Config) {
 
   app.get('/tasks/:t', async c => {
     const s = c.var.s, cr = await courier(s), t = await cr.task(c.req.param('t'))
+    cards.sync(cr, [t], t.id)
     s.last = c.req.path
     return html(c, <v.TaskPage ctx={ctx(s, '/tasks')} task={t} tasks={cr.tasks} cells={await cellsFor(cr, t.orders)} />)
   })
@@ -277,22 +294,46 @@ export function createApp(store: Store, push: Push, cfg: Config) {
   })
 
   type Loaded = { cr: Courier, o: m.Order, task: m.Task | null, url: string, gone: boolean }
-  async function load(c: C): Promise<Loaded> {
+  async function load(c: C, display = false): Promise<Loaded> {
     const cr = await courier(c.var.s), t = c.req.param('t')!, id = c.req.param('o')!
-    const [o, task] = await Promise.all([cr.order(t, id), cr.task(t).catch(e => { if (e instanceof RpcError && e.kind === 'rpc') return null; throw e })])
+    const [o, task] = await Promise.all([display ? cards.read(cr, t, id) : cr.order(t, id), cr.task(t).catch(e => { if (e instanceof RpcError && e.kind === 'rpc') return null; throw e })])
     // Признак оплаты приходит в краткой карточке рейса.
-    if (o.paid === null) o.paid = task?.orders.find(x => x.id === id)?.paid ?? null
+    const order = o.paid === null ? { ...o, paid: task?.orders.find(x => x.id === id)?.paid ?? null } : o
     const gone = !m.CLOSED.includes(o.state) && !task?.orders.some(x => x.id === id)
+    if (gone || m.CLOSED.includes(order.state)) cards.invalidate('order ' + id)
     if (gone && c.req.method !== 'GET') throw new RpcError('bad', v.GONE)
     const url = orderUrl(t, id)
-    if (!gone && o.comment) commented.add(url)
-    else commented.delete(url)
-    return { cr, o, task, url, gone }
+    return { cr, o: order, task, url, gone }
   }
   const O = '/tasks/:t/orders/:o'
 
+  // Один локальный запрос для всех строк, без повторного обращения к Ленте.
+  app.get('/order-previews', c => c.json(cards.previews().map(e => ({
+    url: orderUrl(e.taskId, e.id), pending: !!e.pending, comment: !!e.order?.comment,
+    route: e.order && v.hasDestination(e.order) ? v.mapUrl(e.order) : null,
+  }))))
+
+  // Работает и при нажатии до завершения фонового запроса.
+  app.get(O + '/route', async c => {
+    const t = c.req.param('t')!, id = c.req.param('o')!, entry = cards.get(t, id)
+    let o = entry?.order || await entry?.pending
+    if (!o) {
+      const current = await load(c, true)
+      if (current.gone) throw new RpcError('bad', v.GONE)
+      o = current.o
+    }
+    if (!v.hasDestination(o)) throw new RpcError('bad', 'Лента не прислала адрес для маршрута')
+    return c.redirect(v.mapUrl(o), 302)
+  })
+
   app.get(O, async c => {
-    const { cr, o, task, url, gone } = await load(c)
+    const t = c.req.param('t')!, id = c.req.param('o')!, entry = cards.get(t, id)
+    if (entry?.order && !c.req.header('X-Order-Fresh') && !flashes.has(c.var.s.id)) {
+      c.var.s.last = orderUrl(t, id)
+      return html(c, <v.OrderPage ctx={ctx(c.var.s, '/tasks')} o={entry.order} task={null} tasks={entry.tasks}
+        cells={[]} preview={true} multi={entry.multi} />)
+    }
+    const { cr, o, task, url, gone } = await load(c, true)
     c.var.s.last = gone ? '' : url
     if (!gone) remember(c.var.s, o)
     const cells = await cellsFor(cr, [o])
@@ -492,8 +533,8 @@ export function createApp(store: Store, push: Push, cfg: Config) {
       if (!s || s.dead || !store.subs(id).length || Date.now() - s.seen > 12 * 3600e3) return 0
       let notices: Notice[]
       try {
-        const lists = await (await courier(s)).lists()
-        trackComments(lists)
+        const cr = await courier(s), lists = await cr.lists()
+        retainLists(s, cr, lists)
         const snap = snapshot(lists)
         notices = diff(s.snapshot, snap)
         s.snapshot = snap

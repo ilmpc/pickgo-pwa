@@ -4,8 +4,9 @@ import type { Shift } from './courier'
 import type { RpcError } from './rpc'
 import type { Notice } from './watch'
 import * as m from './model'
+import type { CardCache } from './cards'
 
-export type Ctx = { commented?: ReadonlySet<string>, write: boolean, flash: { text: string, bad?: boolean } | null, path: string }
+export type Ctx = { cards: Pick<CardCache, 'get'>, write: boolean, flash: { text: string, bad?: boolean } | null, path: string }
 
 const STATE: Record<m.State, string> = {
   ACCEPTED: 'Ожидает сборки', PICKING: 'Собирается', READY: 'Собран', EXTRACTING_STARTED: 'Изымается', LOADING: 'Погрузка', EXTRACTING_FINISHED: 'У меня',
@@ -81,16 +82,21 @@ export function mapUrl({ lat, lon, address }: m.Place) {
   return 'https://yandex.ru/maps/?rtt=auto&rtext=~' + encodeURIComponent(destination)
 }
 
-function Address(p: { place: m.Place }) {
-  const { lat, lon, address } = p.place
-  if (!address && (lat === null || lon === null)) return <p>Адрес не пришёл</p>
-  return <div class="destination">
-    <p>{address || 'Точка на карте'}</p>
-    <a class="route" aria-label="Маршрут" hx-boost="false" href={mapUrl(p.place)} target="_blank" rel="noopener noreferrer">
+export const hasDestination = (p: m.Place) => !!p.address.trim() || (p.lat !== null && p.lon !== null && Math.abs(p.lat) <= 90 && Math.abs(p.lon) <= 180)
+
+function Route(p: { href: string, label: string }) {
+  return <a class="route" aria-label={p.label} hx-boost="false" href={p.href} target="_blank" rel="noopener noreferrer">
       <svg viewBox="0 0 24 24" width="25" height="25" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="M8 18h9a3 3 0 0 0 0-6H7a3 3 0 0 1 0-6h13 M16 2l4 4-4 4 M8 18a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0" />
       </svg>
     </a>
+}
+
+function Address(p: { place: m.Place }) {
+  if (!hasDestination(p.place)) return <p>Адрес не пришёл</p>
+  return <div class="destination">
+    <p>{p.place.address || 'Точка на карте'}</p>
+    <Route href={mapUrl(p.place)} label="Маршрут" />
   </div>
 }
 
@@ -157,18 +163,20 @@ const StateLabel = (p: { o: m.Order }) => <b class={'state ' + tone(p.o)}>{m.sto
 const interval = (o: m.Order) => o.from || o.to ? `Клиент ждёт ${o.from}${o.to ? '–' + o.to : ''}` : ''
 
 function Stop(p: { o: m.Order, ctx: Ctx, n?: number }) {
-  const { o } = p
-  return <a class="row" href={orderUrl(o)}>{p.n && <i>{p.n}</i>}<div>
-    <strong>№ {m.shortNumber(o.number)}{(o.comment || (!o.commentKnown && p.ctx.commented?.has(orderUrl(o)))) && <span class="comment-dot" role="img" aria-label="Есть комментарий" />}</strong> <StateLabel o={o} /><p>{o.address || 'Адрес в карточке заказа'}</p><small>{interval(o)}</small> <Badges o={o} />
-    {o.comment && !m.CLOSED.includes(o.state) && <p class="note wish">{o.comment}</p>}
-  </div></a>
+  const { o } = p, url = orderUrl(o), number = m.shortNumber(o.number)
+  const entry = p.ctx.cards.get(o.taskId, o.id), detail = entry?.order
+  const destination = detail && hasDestination(detail) ? detail : o
+  const comment = !!(o.comment || detail?.comment)
+  return <div class="stop" data-order-url={url} data-pending={entry?.pending ? '1' : undefined}>
+    <a class="row" href={url}>{p.n && <i>{p.n}</i>}<div>
+      <strong>№ {number}<span class="comment-dot" role="img" aria-label="Есть комментарий" hidden={!comment} data-listed={o.comment ? '1' : undefined} /></strong> <StateLabel o={o} />
+      {interval(o) && <small>{interval(o)}</small>} <Badges o={o} />
+    </div></a>
+    <Route href={hasDestination(destination) ? mapUrl(destination) : url + '/route'} label={'Маршрут для заказа № ' + number} />
+  </div>
 }
 
-function taskTitle(t: m.Task) {
-  return t.title.replace(/\d+(?:-\d+)*/g, value =>
-    t.orders.some(o => o.number === value || o.number === value.replace(/-/g, '')) ? m.shortNumber(value) : value
-  ) || 'Рейс'
-}
+const taskTitle = (t: m.Task) => 'Рейс · ' + plural(t.orders.length, 'заказ', 'заказа', 'заказов')
 
 export function TasksPage(p: { ctx: Ctx, lists: m.Lists, notices: Notice[], stale: number, offShift: boolean }) {
   const { hub } = p.lists, tasks = m.deliveries(p.lists)
@@ -179,7 +187,7 @@ export function TasksPage(p: { ctx: Ctx, lists: m.Lists, notices: Notice[], stal
     {tasks.map(t => t.rework
       ? <article class="card"><a class="row" href={`/rework/${t.rework.kind}/${t.rework.id}`}><div><strong>{t.rework.kind === 'return' ? 'Забрать возврат' : 'Довоз'} № {m.shortNumber(t.rework.id)}</strong> <b class="state ok">{reworkState(t.rework.state)}</b></div></a></article>
       : <article class="card">
-        {t.orders.length > 1 && <a class="cardhead" href={taskUrl(t.id)}><strong>{taskTitle(t)}</strong><span>{plural(t.orders.length, 'заказ', 'заказа', 'заказов')} · открыть рейс</span></a>}
+        {t.orders.length > 1 && <a class="cardhead" href={taskUrl(t.id)}><strong>{taskTitle(t)}</strong><span>Открыть рейс →</span></a>}
         {t.orders.toSorted((a, b) => m.deliveryRank(a.state) - m.deliveryRank(b.state)).map(o =>
           <Stop o={o} ctx={p.ctx} n={t.orders.length > 1 ? t.orders.indexOf(o) + 1 : undefined} />)}
       </article>)}
@@ -220,8 +228,8 @@ const Wishes = (p: { o: m.Order }) => p.o.quiet || p.o.atDoor ? <section class="
 export const GONE = 'Этого заказа больше нет в вашем рейсе. Откройте актуальный список'
 const Bags = () => <Check name="bags">Ячейки не загрузились. Я проверил, все пакеты у меня</Check>
 
-export function OrderPage(p: { ctx: Ctx, o: m.Order, task: m.Task | null, tasks: boolean, cells: m.Cell[] | null, gone?: boolean }) {
-  const { o } = p, url = orderUrl(o), can = p.gone ? [] : m.allowed(o, p.tasks), why = p.gone ? GONE : m.stop(o), form = { state: o.state }
+export function OrderPage(p: { ctx: Ctx, o: m.Order, task: m.Task | null, tasks: boolean, cells: m.Cell[] | null, gone?: boolean, preview?: boolean, multi?: boolean }) {
+  const { o } = p, url = orderUrl(o), can = p.gone || p.preview ? [] : m.allowed(o, p.tasks), why = p.gone ? GONE : m.stop(o), form = { state: o.state }
   const more = (p.task?.orders.filter(x => x.id !== o.id && !m.CLOSED.includes(x.state)) || []).length, rest = left(p.cells), route = taskUrl(o.taskId)
   const far = o.state === 'DELIVERING' ? { lat: o.lat, lon: o.lon, who: 'клиента' } : o.state === 'READY' || o.state === 'LOADING' ? { lat: o.hub?.lat, lon: o.hub?.lon, who: 'магазина' } : null
   const summary = [o.amount && 'Сумма ' + o.amount, o.payment, o.weight && 'Вес ' + o.weight].filter(Boolean).join(' · ')
@@ -232,8 +240,9 @@ export function OrderPage(p: { ctx: Ctx, o: m.Order, task: m.Task | null, tasks:
   }
   const depart = (text: string, secondary = false) => <Confirm id="go" open={text} secondary={secondary} title="Заказ в машине?" text="Клиент увидит, что вы в пути" yes="Да, выезжаю" action={url + '/depart'} hidden={form}>{o.b2b && <Check name="docs">Взял документы с печатями, 2 экземпляра</Check>}{p.cells === null && <Bags />}</Confirm>
   const pickup = <a class="button" href={url + '/pickup'}>Изъять из ячеек: {plural(rest, 'пакет', 'пакета', 'пакетов')}</a>
-  return <Page ctx={p.ctx} title={'№ ' + m.shortNumber(o.number)} back={more || (p.task?.orders.length || 0) > 1 ? route : '/tasks'} live>
+  return <Page ctx={p.ctx} title={'№ ' + m.shortNumber(o.number)} back={p.multi || more || (p.task?.orders.length || 0) > 1 ? route : '/tasks'} live>
     <h1>№ {m.shortNumber(o.number)}</h1>
+    {p.preview && <p class="flash" data-card-refresh={url} role="status">Показана сохранённая карточка. Проверяем данные…</p>}
     {o.number !== m.shortNumber(o.number) && <small>Для поддержки — № {o.number}</small>}
     <p><StateLabel o={o} /> <Badges o={o} /></p>
     {why ? <p class="flash bad" role="alert">{why}</p> : hint[o.state] ? <p class="flash">{hint[o.state]}</p> : null}

@@ -2,6 +2,7 @@ import { expect, test, describe } from 'bun:test'
 import { Store, type Session } from './db'
 import { Push, validSub } from './push'
 import { createApp } from './app'
+import { CardCache } from './cards'
 import { demoCall, demoState, type Demo } from './fixture'
 import { Courier, findStores, startShift, shift } from './courier'
 import { liveCall, RpcError, type Call } from './rpc'
@@ -27,12 +28,13 @@ function rig(live: { write: boolean, fetch: (method: string, params: any, token:
     if (set) cookie = set.split(';')[0]!
     return r
   }
+  const fresh = async (path: string) => (await made.app.request(path, { headers: { 'X-Order-Fresh': '1' } })).text()
   const get = async (p: string) => (await req('GET', p)).text()
   /** Отправляет форму и открывает страницу, на которую она перевела. */
   const act = async (p: string, body: Record<string, string> = {}) => { const r = await req('POST', p, body); expect(r.status).toBe(303); return get(r.headers.get('location')!) }
   const session = () => store.byId((store.db.query('SELECT id FROM session').get() as any).id)!
   const edit = (f: (s: Session) => void) => { const s = session(); f(s); store.save(s) }
-  return { ...made, store, sent, req, get, act, session, edit }
+  return { ...made, store, sent, req, get, fresh, act, session, edit }
 }
 async function onShift(branch: Demo['branch'] = 'tasks') {
   const d = demoState(branch)
@@ -66,7 +68,7 @@ describe('рейс', () => {
     expect(await r.act(A + '/return', { sku: '100', was: '0', refused: '2' })).toContain('Состав уже изменился')
     expect(await r.act(A + '/return', { sku: '102', was: '0', refused: '300' })).toContain('Неверное количество')
     expect(await r.act(A + '/handover', { state: 'WAITING_CLIENT' })).toContain('Верните')
-    expect(await r.get(B)).toContain('Я на месте') // второй адрес не закрылся
+    expect(await r.fresh(B)).toContain('Я на месте') // второй адрес не закрылся
     expect(await r.act(A + '/handback', { state: 'RETURNING' })).toContain('Ждёт приёма возврата')
 
     await r.act(B + '/arrive', { state: 'DELIVERING' })
@@ -92,8 +94,8 @@ describe('рейс', () => {
     const r = await onShift()
     r.demo(d => { d.tasks[0]!.orders[0]!.paid = false; d.tasks[0]!.orders[1]!.state = 'CANCELED' })
     expect(await r.act(A + '/take', { state: 'READY' })).toContain('Доставка приостановлена')
-    expect(await r.get(A)).not.toContain('/take"')
-    expect(await r.get(B)).toContain('Заказ отменён')
+    expect(await r.fresh(A)).not.toContain('/take"')
+    expect(await r.fresh(B)).toContain('Заказ отменён')
   })
 
   test('B2B: документы до выезда и при вручении', async () => {
@@ -118,11 +120,17 @@ describe('рейс', () => {
     expect(await r.get('/tasks')).not.toContain('/rework/')
   })
 
-  test('комментарии видны в списке и карточке, заметка сборщику скрыта', async () => {
+  test('комментарий отмечен точкой в списках, текст только в карточке', async () => {
     for (const branch of ['tasks', 'orders'] as const) {
       const r = await onShift(branch)
       const pages = await Promise.all(['/tasks', '/tasks/501', A].map(r.get))
-      for (const page of pages) { expect(page).toContain('Подъезд со двора'); expect(page).toContain('Код домофона 15К'); expect(page).not.toContain('Бананы') }
+      for (const page of pages.slice(0, 2)) {
+        expect(page).toContain('aria-label="Есть комментарий" data-listed="1"')
+        expect(page).not.toContain('Подъезд со двора')
+      }
+      expect(pages[2]!).toContain('Подъезд со двора')
+      expect(pages[2]!).toContain('Код домофона 15К')
+      expect(pages[2]!).not.toContain('Бананы')
       expect(pages[2]!.indexOf('Код домофона')).toBeLessThan(pages[2]!.indexOf('Куда везти'))
     }
     expect(m.order({ id: 1, comment: ' Тест ', comments: { courierComment: 'Тест' } }, null, '1').comment).toBe('Тест')
@@ -621,7 +629,7 @@ describe('маршрут и комментарии', () => {
     const r = await onShift('orders')
     const address = 'Учебный проспект, 12, кв. 21, подъезд 3, этаж 5, домофон 21'
     r.demo(d => { d.tasks[0]!.orders[0]!.address = address })
-    const page = await r.get(A)
+    const page = await r.fresh(A)
     expect(page).toContain('<p>' + address + '</p>')
     expect(page).toContain('aria-label="Маршрут" hx-boost="false"')
     expect(page).toContain('rtext=~59.913%2C30.297')
@@ -632,36 +640,142 @@ describe('маршрут и комментарии', () => {
     expect(await r.get('/rework/return/72')).not.toContain('data-copy')
   })
 
-  test('точка из списка или из открытой карточки, повторное чтение списка не вызывает orderGet', async () => {
+  test('список и рейс без адреса, две отдельные ссылки, без текста заметки', async () => {
+    const r = await onShift('orders')
+    r.demo(d => { d.tasks[0]!.title = 'Адрес из названия' })
+    for (const path of ['/tasks', '/tasks/501']) {
+      const page = await r.get(path)
+      expect(page).not.toContain('Адрес из названия')
+      expect(page).not.toContain('Измайловский')
+      expect(page).not.toContain('Адрес в карточке')
+      expect(page).toContain('aria-label="Маршрут для заказа № 1842"')
+      expect(page).toContain('rtext=~59.913%2C30.297')
+      expect(page).toMatch(/<a class="row" href="[^"]+">[^]*?<\/a><a class="route"/)
+    }
+  })
+})
+
+describe('предзагрузка', () => {
+  async function setup() {
     const d = demoState('orders')
     await startShift(demoCall(d), { end: '23:59' })
-    let mode = 'missing', reads = 0
-    const r = rig({ write: true, fetch: async (method, p) => {
-      if (method === 'authTokenGet') return { token: 'T' }
-      if (method === 'orderGet') reads++
-      const result = await demoCall(d)(method, p)
-      if (method === 'orderDeliveryTaskList') for (const t of result.tasks) for (const o of t.orders) {
-        delete o.comment
-        delete o.comments
-        if (mode === 'blank') { o.comment = '   '; o.comments = { courierComment: '\n ', pickerComment: 'Тест' } }
-        if (mode === 'list' && o.hubOrderId === '1843') o.comments = { courierComment: 'Тест' }
+    const calls: string[] = []
+    const hook = { read: async (p: any) => demoCall(d)('orderGet', p) }
+    const r = rig({ write: true, fetch: async (x, p) => {
+      if (x === 'authTokenGet') return { token: 'T' }
+      calls.push(x)
+      if (x === 'orderGet') return hook.read(p)
+      const result = await demoCall(d)(x, p)
+      if (x === 'orderDeliveryTaskList') for (const t of result.tasks) for (const o of t.orders) {
+        delete o.comment; delete o.comments
+        o.deliveryAddress = ''; o.latitude = 0; o.longitude = 0
       }
       return result
     } })
-    const dot = 'aria-label="Есть комментарий"'
-    expect(await r.get('/tasks')).not.toContain(dot)
-    await r.get(A)
-    for (const path of ['/tasks', '/tasks', '/tasks/501']) {
-      const page = await r.get(path)
-      expect(page.split(dot)).toHaveLength(2)
-      expect(page).toContain('№ 1842<span class="comment-dot"')
-      expect(page).not.toContain('Код домофона')
-    }
-    expect(reads).toBe(1)
-    mode = 'blank'
-    expect(await r.get('/tasks')).not.toContain(dot)
-    mode = 'list'
-    expect(await r.get('/tasks')).toContain('№ 1843<span class="comment-dot"')
-    expect(reads).toBe(1)
+    const previews = async () => (await r.req('GET', '/order-previews')).json() as Promise<any[]>
+    return { d, calls, hook, r, previews }
+  }
+
+  test('список не ждёт, одновременные чтения объединяются, точка и маршрут появляются без открытия', async () => {
+    const { r, calls, hook, previews } = await setup()
+    const gate = Promise.withResolvers<void>(), read = hook.read
+    hook.read = async p => { await gate.promise; return read(p) }
+    const page = await r.get('/tasks')
+    expect(page).toContain('data-pending="1"')
+    expect(page).toContain(A + '/route')
+    await r.get('/tasks')
+    expect(calls.filter(x => x === 'orderGet')).toHaveLength(2)
+    expect((await previews()).every(x => x.pending)).toBe(true)
+    gate.resolve()
+    await Bun.sleep(5)
+    expect((await previews()).find(x => x.url === A)).toMatchObject({ comment: true, route: 'https://yandex.ru/maps/?rtt=auto&rtext=~59.913%2C30.297' })
+    expect((await r.req('GET', A + '/route')).status).toBe(302)
+    const preview = await r.get(A)
+    expect(preview).toContain('data-card-refresh')
+    expect(preview).not.toContain('action="' + A + '/depart')
+    expect(calls.filter(x => x === 'orderGet')).toHaveLength(2)
+    expect(await r.fresh(A)).toContain('Изъять из ячеек')
+    expect(calls.filter(x => x === 'orderGet')).toHaveLength(3)
+    expect((await r.req('GET', '/order-previews')).headers.get('cache-control')).toBe('no-store')
+    expect(JSON.stringify(r.session())).not.toContain('Код домофона')
   })
+
+  test('ошибка изолирована, автоматический повтор после паузы, изменения и исчезновение', async () => {
+    const { r, d, calls, hook, previews } = await setup(), read = hook.read
+    const now = Date.now
+    try {
+      hook.read = async p => p.orderId === '1842' ? { error: { message: 'сбой' } } : read(p)
+      await r.get('/tasks'); await Bun.sleep(5)
+      expect((await previews()).find(x => x.url === B).route).toContain('yandex')
+      await r.get('/tasks')
+      expect(calls.filter(x => x === 'orderGet')).toHaveLength(2)
+      hook.read = read
+      Date.now = () => now() + 16_000
+      await r.get('/tasks'); await Bun.sleep(5)
+      expect(calls.filter(x => x === 'orderGet')).toHaveLength(3)
+      d.tasks[0]!.orders[0]!.state = 'DELIVERING'
+      d.tasks[0]!.orders.pop()
+      await r.get('/tasks'); await Bun.sleep(5)
+      expect(await previews()).toHaveLength(1)
+      expect(calls.filter(x => x === 'orderGet')).toHaveLength(4)
+      Date.now = () => now() + 79_000
+      await r.get('/tasks')
+      expect(calls.filter(x => x === 'orderGet')).toHaveLength(5)
+    } finally { Date.now = now }
+  })
+
+  test('перед действием оплата, статус и ячейки проверяются заново, после записи кеш сброшен', async () => {
+    const { r, d, calls, previews } = await setup()
+    await r.get('/tasks'); await Bun.sleep(5)
+    const o = d.tasks[0]!.orders[0]!
+    o.paid = false
+    expect(await r.act(A + '/depart', { state: 'READY' })).toContain('Доставка приостановлена')
+    o.paid = true
+    expect(await r.act(A + '/depart', { state: 'READY' })).toContain('В ячейках остались пакеты')
+    o.cells = []
+    o.state = 'CANCELED'
+    await r.req('POST', A + '/depart', { state: 'READY' })
+    expect(calls).not.toContain('orderUpdate')
+    o.state = 'READY'
+    await r.req('POST', A + '/depart', { state: 'READY' })
+    expect(calls.filter(x => x === 'orderUpdate')).toHaveLength(1)
+    expect((await previews()).some(x => x.url === A)).toBe(false)
+  })
+
+  test('не более трёх фоновых чтений, сброшенная карточка не возвращается из старого запроса', async () => {
+    const cache = new CardCache(), gate = Promise.withResolvers<void>()
+    let running = 0, peak = 0
+    const cr = new Courier(async (_method, p: any) => {
+      peak = Math.max(peak, ++running)
+      await gate.promise
+      running--
+      return { order: { id: p.orderId } }
+    }, false)
+    const task = m.task({ taskId: 'T', orders: Array.from({ length: 7 }, (_, i) => ({ id: i + 1, state: 'READY' })) })
+    cache.sync(cr, [task])
+    const jobs = cache.previews().map(x => x.pending)
+    expect(cache.read(cr, 'T', '1')).toBe(jobs[0]!)
+    cache.invalidate('order 1')
+    gate.resolve()
+    await Promise.allSettled(jobs)
+    expect(peak).toBe(3)
+    expect(cache.get('T', '1')).toBeUndefined()
+    expect(cache.previews().filter(x => x.order)).toHaveLength(6)
+  })
+})
+
+test('одновременные открытия и сверки одной карточки делят запрос, POST не использует результат', async () => {
+  const d = demoState('orders')
+  await startShift(demoCall(d), { end: '23:59' })
+  let reads = 0
+  const r = rig({ write: true, fetch: async (method, p) => {
+    if (method === 'authTokenGet') return { token: 'T' }
+    if (method === 'orderGet') { reads++; await Bun.sleep(5) }
+    return demoCall(d)(method, p)
+  } })
+  const pages = await Promise.all([r.fresh(A), r.fresh(A)])
+  expect(pages[0]).toBe(pages[1])
+  expect(reads).toBe(1)
+  await r.req('POST', A + '/depart', { state: 'READY' })
+  expect(reads).toBe(2)
 })

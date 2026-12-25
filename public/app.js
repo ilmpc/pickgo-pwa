@@ -14,6 +14,7 @@ const REFRESH = 20000
 let refreshedAt = Date.now()
 function refresh() {
   const app = $('#app')
+  if ($('[data-card-refresh]')) return refreshCard($('[data-card-refresh]'))
   if (loading || gesture || !app?.dataset.live || occupied() || $('details[open]')) return
   refreshedAt = Date.now()
   htmx.ajax('GET', location.pathname + location.search, { target: '#app', select: '#app', swap: 'outerHTML show:none' })
@@ -188,7 +189,7 @@ async function reloadScreen() {
   const app = $('#app'), url = location.href
   indicator('loading', 'Загрузка…')
   try {
-    const response = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(40000) })
+    const response = await fetch(url, { headers: { 'X-Order-Fresh': '1' }, cache: 'no-store', signal: AbortSignal.timeout(40000) })
     const html = await response.text()
     if (!app.isConnected || location.href !== url || occupied()) return indicator('', '')
     if (!response.ok || !html.includes('id="app"') || html.includes('data-load-error')) throw Error()
@@ -205,7 +206,51 @@ async function reloadScreen() {
   } finally { loading = false }
 }
 
+// Карточки загружаются сервером. Пока они в работе, обновляем только точки и ссылки.
+async function updateStops(app) {
+  let delay = 250
+  while (app.isConnected && $('[data-pending]', app)) {
+    await new Promise(resolve => setTimeout(resolve, delay))
+    if (!app.isConnected || document.hidden) return
+    delay = Math.min(delay * 2, 2000)
+    try {
+      const response = await fetch('/order-previews', { cache: 'no-store', signal: AbortSignal.timeout(8000) })
+      const cards = new Map((await response.json()).map(card => [card.url, card]))
+      if (!app.isConnected) return
+      for (const row of app.querySelectorAll('[data-pending]')) {
+        const card = cards.get(row.dataset.orderUrl)
+        if (card?.pending) continue
+        delete row.dataset.pending
+        if (!card) continue
+        const dot = $('.comment-dot', row)
+        dot.hidden = !dot.dataset.listed && !card.comment
+        if (card.route) $('.route', row).href = card.route
+      }
+    } catch { return } // Следующая сверка списка повторит попытку.
+  }
+}
+
+async function refreshCard(banner) {
+  if (banner.dataset.loading) return
+  banner.dataset.loading = '1'
+  try {
+    const response = await fetch(banner.dataset.cardRefresh, {
+      headers: { 'X-Order-Fresh': '1' }, cache: 'no-store', signal: AbortSignal.timeout(40000),
+    })
+    const html = await response.text()
+    if (!banner.isConnected) return
+    if (!response.ok || !html.includes('id="app"') || html.includes('data-load-error') || html.includes('data-card-refresh')) throw Error()
+    htmx.swap('#app', html, { swapStyle: 'outerHTML', settleDelay: 0 }, { select: '#app' })
+  } catch {
+    banner.classList.add('bad')
+    banner.textContent = 'Не удалось обновить карточку. Данные могут устареть. Потяните экран вниз для повтора.'
+  } finally { delete banner.dataset.loading }
+}
+
 function ready() {
+  const app = $('#app'), banner = $('[data-card-refresh]')
+  if (banner) refreshCard(banner)
+  if (app && $('[data-pending]', app)) updateStops(app)
   showGeo(); pushView().catch(() => toast('Не удалось проверить уведомления'))
   if (resumeScan) { resumeScan = false; if ($('[data-scan]') && !$('.flash.bad')) startScan() }
 }
